@@ -15,6 +15,44 @@ Each namespace has a fixed positive ceiling. Reserved ranges are monotonic, with
 - `open_view(view_id, start, stop)` freezes an export window and returns its `end = min(stop, ready)`. At most four active views exist. Paging with `page(view_id, after, limit)` returns `(next_after, entries)` where each entry is `(kind, lo, hi, payload)`; pages cover `(after, next_after]` without gaps or duplicates and may be reread from any saved checkpoint. A view's classifications and payloads never change afterwards.
 - `prune(through)` advances the cleanup line inside `ready`, immediately freeing receive quota. Payloads still needed by active views are snapshotted per view (a view keeps exactly the payloads it covers) and released when the view closes via `close_view`. Starting a new view below the line raises `HistoryPruned`; starting above `ready` raises `NotReady`.
 
+## archiveproof: sealed archives for an offline source
+
+`archiveproof` lets a source freeze one export while its database is briefly online, then hands the bytes to untrusted intermediaries that never share its key. Every archived entry (a `data` point or a merged `unused`/`untracked` run) is a leaf of a SHA-256 Merkle tree. The small `anchor` (at most 256 bytes) carries the tree root inside a keyed HMAC and travels through a trusted channel; the self-contained, keyless `archive` and every `fragment` travel through the relay. A fragment proves its own completeness and authenticity against the anchor, so recovery never contacts the source and never downloads bytes outside the request.
+
+- `seal(feed, view_id, start, end, archive_id, key)` reads a frozen view and returns `(anchor, archive)`. It adds no reservations, facts or cleanup state to the source and returns nothing on failure, so a partial seal is never delivered. A range escaping the view raises `SealIncomplete`; an unknown or closed view raises the original `UnknownView`. Seal boundaries must land on RangeFeed entry edges (a cut inside a blank span is still allowed). The same `archive_id`/boundaries/key used by two sources that differ in a single byte produce different roots, so none of their fragments are interchangeable.
+- `cut(archive, start, end)` is keyless and returns a fragment for any subrange inside the seal, raising `ValueError` outside it. Boundary leaves are clipped at recovery time, blank spans are never expanded into per-number entries, and the fragment size stays within `4096 + 192*k + 2*p` for the `k` entries and `p` payload bytes in the request.
+- `Restore(path, anchor, key, start, end)` binds one SQLite file to one task. A bad anchor, an anchor that differs from the file's, or a different target range raises `RestoreConflict`; a target outside the anchor raises `ValueError` on a new file. State and received payloads survive process restarts.
+- `receive(start, end, fragment)` verifies the declared range, the archive root and the contiguous Merkle proof, then persists atomically: wrong range, foreign archive, corruption or unprovable coverage raises `InvalidFragment` and leaves prior progress untouched. Fragments may be reordered, overlapped and replayed; each number keeps one payload copy. `status()` reports the contiguous `through` frontier and the retained `stored_payload_bytes`. `finish()` raises `IncompleteRestore` while any number is missing and otherwise returns the merged, number-ordered `(kind, lo, hi, payload)` list.
+
+### Minimal archiveproof example
+
+The complete runnable version is in [`example_archiveproof.py`](example_archiveproof.py); its core shows the trusted anchor, fragment authentication and how bad or missing pieces are handled:
+
+```python
+from rangefeed import RangeFeed
+import archiveproof as ap
+
+key = b'...' * 4                       # pre-shared; never stored in a fragment
+anchor, archive = ap.seal(feed, 'frozen', 0, 8, 'nightly-1', key)
+# deliver anchor over the trusted channel; relay only gets archive bytes
+head = ap.cut(archive, 0, 5)
+tail = ap.cut(archive, 5, 8)
+
+restore = ap.Restore('restore.db', anchor, key, 0, 8)
+restore.receive(5, 8, tail)            # fragments may arrive out of order
+try:
+    restore.finish()                   # prefix still missing
+except ap.IncompleteRestore:
+    ...                                # keep waiting, status() is unchanged
+try:
+    restore.receive(0, 5, corrupt_bytes)
+except ap.InvalidFragment:
+    ...                                # rejected, nothing is persisted
+restore.receive(0, 5, head)            # replay-safe, survives restarts
+result = restore.finish()
+```
+
+
 ### Minimal example
 
 The complete runnable version is in [`example_export.py`](example_export.py); its core shows export restart, quota handling and pruned history:
@@ -55,6 +93,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest discover -v
 .venv/bin/python -B demo.py
 .venv/bin/python -B example_export.py
+.venv/bin/python -B example_archiveproof.py
 ```
 
 Expected demonstration output
