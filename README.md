@@ -69,6 +69,63 @@ clone.grant('drill-next', 1)                # first new grant starts at snap['re
 
 The complete runnable walkthrough — late target provisioning, a `limit=1` step in one process, resume and publication in later processes, source taken offline, and completing the unfinished grant inside the clone — is [`example_clone.py`](example_clone.py); the process-spanning acceptance is `test_clone.py`.
 
+## Staged ingests: accept the batch, then collect the body
+
+A producer that holds a grant may not have all upstream body pieces assembled yet. `begin_ingest` first reserves the whole declaration — numbers, receive quota and one volume's writable space — and only afterwards do 1024-byte-unit chunks arrive out of order via `append_ingest`. The batch becomes ordinary terminal facts exactly once, in `finish_ingest`; `cancel_ingest` releases every reservation. This is a two-volume feature: a new ingest is accepted only when both volumes are `active` and no clone cross-section is pending; any other state (including the legacy SQLite-payload mode) raises `IngestUnavailable`. While an ingest is active, starting a clone or retiring a volume likewise raises `IngestUnavailable`; these gates do not affect libraries or calls with no active ingest.
+
+All six new exceptions are importable from `rangefeed`: `IngestUnavailable`, `IngestConflict`, `IngestClosed`, `IngestIncomplete`, `IngestDigestMismatch` and `UnknownIngest`.
+
+- `begin_ingest(ingest_id, grant_id, *, records, unused, volume=None)` validates and accepts the declaration and returns the selected volume name. `ingest_id` follows the `grant_id` identity rules. `records` is a nonempty list of `(number, length, sha256)` with `1 <= length <= 4096` and a 32-byte digest; `unused` is a list of closed `(lo, hi)` intervals. The two lists total at most 64 items, all inside the same existing grant and mutually disjoint; every declared number/interval must still be uncompleted. Unknown grants raise `UnknownGrant`; malformed values/ranges raise `ValueError`.
+- Identity is the normalised request: record order and unused-interval order do not matter. Replaying the same `ingest_id` with the same request while active or after completion returns the original volume; changing the grant, records, unused span or the `volume` argument raises `IngestConflict`. Replaying the identical request after cancellation raises `IngestClosed`. At most 2 ingests may be active per library and at most 32 ingest identities may ever have been accepted; exceeding either raises `IngestUnavailable`, and a quota/volume failure consumes no identity so the identical request can be retried.
+- Acceptance checks, in order: the admission state/limits, terminal facts (`FactConflict` for any already-finished number or interval), ownership of other active ingests (`IngestConflict` on overlap), the whole-library receive quota (`CapacityExceeded`), and finally one volume that can hold the entire batch after deducting active-ingest occupancy — an explicit `volume=` follows the same unknown/non-active/space errors as `settle`, and with `volume=None` the sorted active-volume auto-selection order is unchanged. A failed acceptance leaves no identity, number ownership or quota/volume occupancy. Acceptance adds no terminal facts and does not advance `ready`.
+- `append_ingest(ingest_id, number, offset, payload)` stores one chunk. `offset` is a zero-based 1024-byte unit index and `len(payload)` must equal `min(1024, declared_length - offset*1024)`; chunks may arrive out of order. Replaying the same chunk with the same bytes succeeds; different bytes raise `IngestConflict` while the other received chunks stay valid. A number/offset/length outside the declaration raises `ValueError`; an unknown ingest raises `UnknownIngest`; a chunk for a cancelled or finished ingest raises `IngestClosed`. Chunk bytes and metadata are durable in SQLite and survive process exit and volume-handle release.
+- `finish_ingest(ingest_id)` assembles every declared body: any missing unit raises `IngestIncomplete`; once all chunks are present a digest mismatch raises `IngestDigestMismatch`. Both failures preserve the receive state, so the caller can resume missing chunks or cancel and start a new identity. On success the declared bodies and `unused` intervals are published atomically as the grant's normal `rf_facts` (reusing the quota acquired at acceptance), the chosen volume receives the bytes through the same tail/hole placement as `settle`, and `ready` advances. It returns the volume name and is retryable across processes without duplicating facts, extents or quota.
+- `cancel_ingest(ingest_id)` drops the received chunks and flips the identity to cancelled, releasing its numbers, quota and volume occupancy immediately — no `unused` fact is created and ordinary `settle` can use the numbers and space at once. Cancelling is idempotent; cancelling a finished ingest raises `IngestClosed`; later chunks and `finish` raise `IngestClosed` even if the numbers and disk space have since been reused by other writers.
+
+Coexistence with the old paths is preserved:
+
+- `settle()` now rejects, after its terminal-state checks, any batch whose records or `unused` intervals overlap an active ingest (`IngestConflict`; the whole batch takes no effect); all other batches write exactly as before. Its receive-quota count is committed payload bytes past the cleanup line plus the declared length of every active ingest (below-line bytes kept for frozen views still occupy volume space but have released quota). Volume selection and the explicit-`volume` check deduct the length reserved by active ingests on that volume, so a pinned `settle` can fail with `VolumeCapacityExceeded` while auto-selection routes the batch to another fitting volume; receive-quota exhaustion is still reported before volume exhaustion.
+- `storage_status()` reports per volume `used` as completed body bytes only, `reserved` including both retirement pins and active-ingest declarations, and `writable = capacity - used - reserved` on active volumes. `status()` keeps its original body statistics (committed bodies only). Views and paging see only committed facts; a view opened before `finish` keeps its frozen empty/partial boundary and never grows when the ingest later completes. Pruning, bare issuance, grants, clones and retirement keep working; an ingest is mutually exclusive with a pending clone and with starting retirement, and the two-volume/existing-rule locks and same-process thread/connection sharing are unchanged.
+
+### Minimal ingest example
+
+The complete runnable version (out-of-order last chunk, `IngestIncomplete` resume, identity/chunk/finish retries, cancellation followed by ordinary `settle`, and late-call `IngestClosed`) is [`example_ingest.py`](example_ingest.py):
+
+```python
+import hashlib
+from rangefeed import RangeFeed, IngestIncomplete, IngestClosed
+
+feed = RangeFeed('feed.db', byte_limit=8192,
+                 volumes={'alpha': 'alpha.bin', 'beta': 'beta.bin'})
+feed.grant('batch-g', 3)                       # numbers 1..3
+body = b'L' * 1280                             # units: 1024 + 256
+digest = hashlib.sha256(body).digest()
+
+# Reserve #1's body bytes and abandon #2..3 before any chunk is assembled.
+volume = feed.begin_ingest('batch-1', 'batch-g',
+                           records=[(1, len(body), digest)],
+                           unused=[(2, 3)], volume='alpha')
+
+feed.append_ingest('batch-1', 1, 1, body[1024:])   # last 256 bytes first
+try:
+    feed.finish_ingest('batch-1')                  # missing unit 0
+except IngestIncomplete:
+    feed.append_ingest('batch-1', 1, 0, body[:1024])  # resume the gap
+print(feed.finish_ingest('batch-1'))              # -> 'alpha'; retry-safe
+
+# A batch that can no longer be assembled is cancelled; its numbers and
+# quota return to the ordinary settle path immediately.
+feed.begin_ingest('batch-2', 'batch-g2', records=[(4, 512, digest4)], unused=[])
+feed.cancel_ingest('batch-2')
+feed.settle('batch-g2', records=[(4, producer_bytes)], unused=[], volume='alpha')
+try:
+    feed.append_ingest('batch-2', 4, 0, producer_bytes)
+except IngestClosed:                             # cancelled identity stays closed
+    ...
+```
+
+The process-spanning acceptance (accept and partial chunk in one process, conflicting replay of a changed chunk after restart, original request/chunk replay, same-volume ordinary production, an empty frozen view, cross-process `finish` retry, final verification and the digest-mismatch/cancel recovery) is `test_ingest.py`.
+
 ## archiveproof: sealed archives for an offline source
 
 `archiveproof` lets a source freeze one export while its database is briefly online, then hands the bytes to untrusted intermediaries that never share its key. Every archived entry (a `data` point or a merged `unused`/`untracked` run) is a leaf of a SHA-256 Merkle tree. The small `anchor` (at most 256 bytes) carries the tree root inside a keyed HMAC and travels through a trusted channel; the self-contained, keyless `archive` and every `fragment` travel through the relay. A fragment proves its own completeness and authenticity against the anchor, so recovery never contacts the source and never downloads bytes outside the request.
@@ -148,6 +205,7 @@ python3 -m venv .venv
 .venv/bin/python -B demo.py
 .venv/bin/python -B example_export.py
 .venv/bin/python -B example_volumes.py
+.venv/bin/python -B example_ingest.py
 .venv/bin/python -B example_clone.py
 .venv/bin/python -B example_archiveproof.py
 ```

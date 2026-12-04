@@ -33,6 +33,8 @@ __all__ = [
     'HistoryPruned', 'NotReady', 'ViewConflict', 'ViewLimit', 'UnknownView',
     'VolumeUnavailable', 'VolumeCapacityExceeded',
     'CloneBusy', 'CloneConflict', 'UnknownClone',
+    'IngestUnavailable', 'IngestConflict', 'IngestClosed',
+    'IngestIncomplete', 'IngestDigestMismatch', 'UnknownIngest',
 ]
 
 _SCHEMA_VERSION = 1
@@ -60,6 +62,15 @@ _MAX_VOLUME_BYTES = 1048576
 _CLONE_PENDING = 1
 _CLONE_PUBLISHED = 2
 _CLONE_IDENTITY_LIMIT = 8
+
+# Staged multi-chunk ingests: an ingest reserves its whole declared body
+# length at acceptance and receives 1024-byte-unit chunks out of order.
+_INGEST_ACTIVE = 1
+_INGEST_FINISHED = 2
+_INGEST_CANCELLED = 3
+_INGEST_ACTIVE_LIMIT = 2
+_INGEST_IDENTITY_LIMIT = 32
+_INGEST_CHUNK_UNIT = 1024
 
 # Sentinel: an omitted ceiling/byte_limit on reopen inherits the persisted
 # value instead of being compared against the historical default.
@@ -124,6 +135,30 @@ class CloneConflict(RangefeedError):
 
 class UnknownClone(RangefeedError):
     """No clone cross-section with the given identity was ever begun."""
+
+
+class IngestUnavailable(RangefeedError):
+    """A new ingest cannot be accepted: volume/clone state or library limits."""
+
+
+class IngestConflict(RangefeedError):
+    """An ingest identity is rebound to another request, or ownership overlaps."""
+
+
+class IngestClosed(RangefeedError):
+    """The ingest was cancelled or has already finished."""
+
+
+class IngestIncomplete(RangefeedError):
+    """Not every declared chunk of the ingest has arrived."""
+
+
+class IngestDigestMismatch(RangefeedError):
+    """An assembled ingest body does not match its declared SHA-256 digest."""
+
+
+class UnknownIngest(RangefeedError):
+    """No ingest with the given identity was ever accepted."""
 
 
 def _check_identity(value):
@@ -304,6 +339,7 @@ class RangeFeed:
         db.execute('CREATE TABLE rf_view_payloads (view_id TEXT NOT NULL, lo INTEGER NOT NULL, '
                    'payload BLOB NOT NULL, PRIMARY KEY(view_id, lo)) WITHOUT ROWID')
         db.execute('CREATE INDEX idx_rf_vp_lo ON rf_view_payloads(lo)')
+        RangeFeed._create_ingest_tables(db)
 
     @staticmethod
     def _create_volume(db, byte_limit, prepared):
@@ -344,6 +380,41 @@ class RangeFeed:
             'CREATE TABLE rf_reservations (volume TEXT NOT NULL, lo_num INTEGER NOT NULL, '
             'off INTEGER NOT NULL, length INTEGER NOT NULL, '
             'PRIMARY KEY(volume, lo_num, off)) WITHOUT ROWID')
+        RangeFeed._create_ingest_tables(db)
+
+    @staticmethod
+    def _create_ingest_tables(db):
+        """Metadata and durable out-of-order chunks for staged ingests.
+
+        The ingest identity and its normalized declaration survive process
+        restarts; chunk bytes live in SQLite (no extra ``<db>.ingest-*``
+        staging files are created by this implementation).  Occupancy is
+        derived from ``rf_ingests``/``rf_ingest_items`` only while the ingest
+        is ``active``; finishing converts the declaration into ordinary
+        ``rf_facts``/``rf_extents`` rows and cancelling simply flips state.
+        """
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS rf_ingests (uid INTEGER PRIMARY KEY AUTOINCREMENT, '
+            'ingest_id TEXT NOT NULL UNIQUE, grant_id TEXT NOT NULL, volume TEXT NOT NULL, '
+            'requested_volume TEXT, state INTEGER NOT NULL, total_bytes INTEGER NOT NULL DEFAULT 0, '
+            'created_at REAL NOT NULL, closed_at REAL)')
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS rf_ingest_items (uid INTEGER PRIMARY KEY AUTOINCREMENT, '
+            'ingest_uid INTEGER NOT NULL, kind INTEGER NOT NULL, lo INTEGER NOT NULL, '
+            'hi INTEGER NOT NULL, length INTEGER NOT NULL DEFAULT 0, digest BLOB)')
+        db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_rf_ingest_items_ingest '
+            'ON rf_ingest_items(ingest_uid)')
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS rf_ingest_parts (ingest_uid INTEGER NOT NULL, '
+            'lo_num INTEGER NOT NULL, unit INTEGER NOT NULL, payload BLOB NOT NULL, '
+            'PRIMARY KEY(ingest_uid, lo_num, unit)) WITHOUT ROWID')
+
+    @staticmethod
+    def _ingest_tables_present(db):
+        return db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rf_ingests'"
+        ).fetchone() is not None
 
     # ------------------------------------------------------------------ utils
     @contextmanager
@@ -705,6 +776,7 @@ class RangeFeed:
         _check_identity(clone_id)
         with self._tx() as db:
             self._ensure_clone_tables(db)
+            self._create_ingest_tables(db)
             existing = db.execute(
                 'SELECT reserved, ready, pruned FROM rf_clones WHERE clone_id=?',
                 (clone_id,)).fetchone()
@@ -712,6 +784,10 @@ class RangeFeed:
                 return {'reserved': existing[0],
                         'ready': existing[1],
                         'pruned': existing[2]}
+            if self._active_ingest_count(db):
+                raise IngestUnavailable(
+                    'an ingest is still receiving; finish or cancel it '
+                    'before beginning a clone cross-section')
             identity_count = db.execute(
                 'SELECT COUNT(*) FROM rf_clones').fetchone()[0]
             if identity_count >= _CLONE_IDENTITY_LIMIT:
@@ -1143,6 +1219,7 @@ class RangeFeed:
             previous_hi = hi
 
         with self._tx() as db:
+            self._create_ingest_tables(db)
             grant = db.execute(
                 'SELECT lo, hi FROM rf_grants WHERE grant_id=?', (grant_id,)).fetchone()
             if grant is None:
@@ -1177,9 +1254,20 @@ class RangeFeed:
                         raise FactConflict('unused interval %d..%d conflicts with stored facts'
                                            % (lo, hi))
 
-            # Phase 2: logical quota (conflicts take priority and were raised above).
-            live = self._live_bytes(db)
-            if live + new_data_bytes > self._meta(db)['byte_limit']:
+            # Phase 1b: an active ingest owns the same numbers/ranges.  This is
+            # checked after terminal conflicts and rejects the whole batch.
+            for ingest_id, _kind, ilo, ihi in self._active_ingest_spans(db):
+                for lo, hi, _kind, _payload in items:
+                    if lo <= ihi and hi >= ilo:
+                        raise IngestConflict(
+                            'settle batch overlaps active ingest %r' % ingest_id)
+
+            # Phase 2: logical quota (conflicts take priority and were raised
+            # above).  Only committed bodies past the cleanup line count;
+            # every active ingest has already reserved its declared length.
+            quota_used = (self._quota_committed_bytes(db)
+                          + self._active_ingest_bytes(db))
+            if quota_used + new_data_bytes > self._meta(db)['byte_limit']:
                 raise CapacityExceeded('payload byte limit exceeded')
 
             if self._store_mode == _STORE_VOLUME:
@@ -1220,10 +1308,13 @@ class RangeFeed:
                 raise VolumeUnavailable('volume %r cannot accept new payloads' % requested)
             free = self._free_intervals(db, requested, capacity)
             writable = sum(end - start for start, end in free)
-            if writable < total:
+            ingest_reserved = self._active_ingest_bytes(db, requested)
+            available = writable - ingest_reserved
+            if available < total:
                 raise VolumeCapacityExceeded(
                     'volume %r has only %d of %d writable bytes'
-                    % (requested, writable, total))
+                    ' (%d reserved by active ingests)'
+                    % (requested, available, total, ingest_reserved))
             chosen = requested
         else:
             chosen = None
@@ -1232,20 +1323,43 @@ class RangeFeed:
                     continue
                 free = self._free_intervals(db, name, capacity)
                 writable = sum(end - start for start, end in free)
-                if writable >= total:
+                if writable - self._active_ingest_bytes(db, name) >= total:
                     chosen = name
                     break
             if chosen is None:
                 raise VolumeCapacityExceeded(
                     'no active volume can hold the %d-byte batch' % total)
 
-        capacity, tail, state = by_name[chosen]
-        # First-fill rule: while the never-written tail holds the whole batch,
-        # append every payload contiguously in ascending number order.
+        self._write_payloads_to_volume(db, chosen, new_payloads)
+
+        for lo, hi, kind, payload in new_items:
+            if kind == _DATA:
+                digest = hashlib.sha256(payload).digest()
+            else:
+                digest = None
+            db.execute('INSERT INTO rf_facts VALUES(?,?,?,?,?,?)',
+                       (kind, lo, hi, grant_id, digest, None))
+
+    def _write_payloads_to_volume(self, db, chosen, payloads):
+        """Write committed payloads to one active volume and record extents.
+
+        The never-written tail is used contiguously in ascending number order
+        when it holds the whole batch; otherwise each payload uses first-fit
+        hole placement and may be split across several offsets.
+        """
+        row = db.execute(
+            'SELECT capacity, tail, state FROM rf_volumes WHERE name=?',
+            (chosen,)).fetchone()
+        if row is None:
+            raise VolumeUnavailable('unknown volume %r' % chosen)
+        capacity, tail, state = row
+        if state != _VOLUME_ACTIVE:
+            raise VolumeUnavailable('volume %r is not active' % chosen)
+        total = sum(len(payload) for _number, payload in payloads)
         if capacity - tail >= total:
             handle = self._volume_file(chosen)
             offset = tail
-            for number, payload in new_payloads:
+            for number, payload in payloads:
                 handle.seek(offset)
                 handle.write(payload)
                 db.execute('INSERT INTO rf_extents VALUES(?,?,?,?)',
@@ -1255,16 +1369,446 @@ class RangeFeed:
             os.fsync(handle.fileno())
             db.execute('UPDATE rf_volumes SET tail=? WHERE name=?', (offset, chosen))
         else:
-            for number, payload in new_payloads:
+            for number, payload in payloads:
                 self._write_volume_bytes(db, chosen, payload, number)
 
-        for lo, hi, kind, payload in new_items:
-            if kind == _DATA:
-                digest = hashlib.sha256(payload).digest()
+    # ------------------------------------------------------------------ ingest
+    @staticmethod
+    def _parse_ingest_request(records, unused):
+        """Validate and normalise a begin_ingest declaration.
+
+        Order of records/unused does not affect identity: records are sorted
+        by number and unused intervals by their lower bound.  Returns
+        ``(data, spans, total_bytes)`` with ``data`` a sorted list of
+        ``(number, length, digest)`` and ``spans`` a sorted list of
+        ``(lo, hi)``.
+        """
+        if not isinstance(records, (list, tuple)) or len(records) == 0:
+            raise ValueError(
+                'records must be a nonempty list of (number, length, sha256)')
+        if not isinstance(unused, (list, tuple)):
+            raise ValueError('unused must be a list of inclusive intervals')
+        data = []
+        for item in records:
+            try:
+                number, length, digest = item
+            except (TypeError, ValueError):
+                raise ValueError('malformed ingest record: %r' % (item,)) from None
+            if not _is_int(number) or not 1 <= number <= MAX_ID:
+                raise ValueError('invalid ingest record number')
+            if not _is_int(length) or not 1 <= length <= 4096:
+                raise ValueError('ingest record length must be an int in 1..4096')
+            if type(digest) is not bytes or len(digest) != 32:
+                raise ValueError('ingest record digest must be exactly 32 raw bytes')
+            data.append((number, length, digest))
+        spans = []
+        for interval in unused:
+            try:
+                lo, hi = interval
+            except (TypeError, ValueError):
+                raise ValueError('malformed unused interval: %r' % (interval,)) from None
+            if not _is_int(lo) or not _is_int(hi) or not 1 <= lo <= hi <= MAX_ID:
+                raise ValueError('invalid unused interval')
+            spans.append((lo, hi))
+        if len(data) + len(spans) > 64:
+            raise ValueError('at most 64 records and unused intervals per ingest')
+        combined = [(number, number) for number, _length, _digest in data] + spans
+        combined.sort()
+        previous_hi = 0
+        for lo, hi in combined:
+            if lo <= previous_hi:
+                raise ValueError(
+                    'ingest records and unused intervals must be mutually disjoint')
+            previous_hi = hi
+        data.sort(key=lambda row: row[0])
+        spans.sort()
+        total_bytes = sum(length for _number, length, _digest in data)
+        return data, spans, total_bytes
+
+    @staticmethod
+    def _active_ingest_count(db):
+        if not RangeFeed._ingest_tables_present(db):
+            return 0
+        return db.execute(
+            'SELECT COUNT(*) FROM rf_ingests WHERE state=?',
+            (_INGEST_ACTIVE,)).fetchone()[0]
+
+    @staticmethod
+    def _active_ingest_bytes(db, volume=None):
+        """Declared body length reserved by active ingests, per volume."""
+        if not RangeFeed._ingest_tables_present(db):
+            return 0
+        sql = ('SELECT COALESCE(SUM(ii.length), 0) FROM rf_ingests AS i '
+               'JOIN rf_ingest_items AS ii ON ii.ingest_uid = i.uid '
+               'WHERE i.state=?')
+        params = [_INGEST_ACTIVE]
+        if volume is not None:
+            sql += ' AND i.volume=?'
+            params.append(volume)
+        return db.execute(sql, params).fetchone()[0]
+
+    @staticmethod
+    def _active_ingest_spans(db):
+        """``(ingest_id, kind, lo, hi)`` items owned by active ingests."""
+        if not RangeFeed._ingest_tables_present(db):
+            return []
+        return db.execute(
+            'SELECT i.ingest_id, ii.kind, ii.lo, ii.hi '
+            'FROM rf_ingest_items AS ii JOIN rf_ingests AS i '
+            'ON i.uid = ii.ingest_uid WHERE i.state=? ORDER BY i.uid, ii.uid',
+            (_INGEST_ACTIVE,)).fetchall()
+
+    def _quota_committed_bytes(self, db):
+        """Committed payload bytes still inside the receive quota.
+
+        The cleanup line releases quota even when frozen views keep the
+        below-line bytes on a volume; those bytes still occupy volume space
+        and are accounted by the volume free lists instead.
+        """
+        pruned = self._meta(db)['pruned']
+        if self._store_mode == _STORE_VOLUME:
+            return db.execute(
+                'SELECT COALESCE(SUM(e.length), 0) FROM rf_extents AS e '
+                'JOIN rf_facts AS f ON f.lo = e.lo_num '
+                'WHERE f.kind=? AND f.lo > ?', (_DATA, pruned)).fetchone()[0]
+        return db.execute(
+            'SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM rf_facts '
+            'WHERE kind=? AND lo > ?', (_DATA, pruned)).fetchone()[0]
+
+    @staticmethod
+    def _stored_ingest_request(db, uid, grant_id, volume):
+        data = [(lo, length, digest) for lo, length, digest in db.execute(
+            'SELECT lo, length, digest FROM rf_ingest_items '
+            'WHERE ingest_uid=? AND kind=? ORDER BY lo', (uid, _DATA))]
+        spans = [(lo, hi) for lo, hi in db.execute(
+            'SELECT lo, hi FROM rf_ingest_items '
+            'WHERE ingest_uid=? AND kind=? ORDER BY lo', (uid, _UNUSED))]
+        return grant_id, tuple(data), tuple(spans), volume
+
+    def begin_ingest(self, ingest_id, grant_id, *, records, unused, volume=None):
+        """Accept a staged batch and reserve its numbers, quota and volume.
+
+        Returns the name of the selected volume.  Acceptance creates no
+        terminal facts and does not advance ``ready``; the declared body
+        bytes are reserved against the receive quota and the chosen volume's
+        writable space until :meth:`finish_ingest` or :meth:`cancel_ingest`.
+        """
+        _check_identity(ingest_id)
+        _check_identity(grant_id)
+        if volume is not None:
+            _check_identity(volume)
+        data, spans, total_bytes = self._parse_ingest_request(records, unused)
+        incoming = (grant_id, tuple(data), tuple(spans), volume)
+        with self._tx() as db:
+            self._create_ingest_tables(db)
+            existing = db.execute(
+                'SELECT uid, grant_id, volume, requested_volume, state '
+                'FROM rf_ingests WHERE ingest_id=?', (ingest_id,)).fetchone()
+            if existing is not None:
+                uid, old_grant, chosen_volume, requested_volume, state = existing
+                stored = self._stored_ingest_request(
+                    db, uid, old_grant, requested_volume)
+                if incoming != stored:
+                    raise IngestConflict(
+                        'ingest_id %r was already accepted with a different '
+                        'request' % ingest_id)
+                if state in (_INGEST_ACTIVE, _INGEST_FINISHED):
+                    return chosen_volume
+                raise IngestClosed('ingest %r was cancelled' % ingest_id)
+
+            grant = db.execute(
+                'SELECT lo, hi FROM rf_grants WHERE grant_id=?',
+                (grant_id,)).fetchone()
+            if grant is None:
+                raise UnknownGrant(grant_id)
+            g_lo, g_hi = grant
+            for number, _length, _digest in data:
+                if number < g_lo or number > g_hi:
+                    raise ValueError('ingest record number is outside of its grant')
+            for lo, hi in spans:
+                if lo < g_lo or hi > g_hi:
+                    raise ValueError('unused interval is outside of its grant')
+
+            # Admission gate: staged ingests are a two-volume feature and no
+            # online cross-section may be in progress.
+            if self._store_mode != _STORE_VOLUME:
+                raise IngestUnavailable(
+                    'begin_ingest requires the two-volume payload mode')
+            volume_rows = db.execute(
+                'SELECT name, state FROM rf_volumes ORDER BY name').fetchall()
+            if (len(volume_rows) != 2
+                    or any(state != _VOLUME_ACTIVE
+                           for _name, state in volume_rows)):
+                raise IngestUnavailable(
+                    'both volumes must be active to accept a new ingest')
+            if self._clone_pending_uids(db):
+                raise IngestUnavailable(
+                    'a clone cross-section is still unfinished')
+            if self._active_ingest_count(db) >= _INGEST_ACTIVE_LIMIT:
+                raise IngestUnavailable(
+                    'at most %d active ingests are allowed per library'
+                    % _INGEST_ACTIVE_LIMIT)
+            identity_count = db.execute(
+                'SELECT COUNT(*) FROM rf_ingests').fetchone()[0]
+            if identity_count >= _INGEST_IDENTITY_LIMIT:
+                raise IngestUnavailable(
+                    'at most %d ingest identities are accepted per library'
+                    % _INGEST_IDENTITY_LIMIT)
+
+            candidate = [(number, number) for number, _l, _d in data] + spans
+
+            # 1) Terminal state of every declared number/interval.
+            for lo, hi in candidate:
+                hit = db.execute(
+                    'SELECT 1 FROM rf_facts WHERE lo<=? AND hi>=? LIMIT 1',
+                    (hi, lo)).fetchone()
+                if hit is not None:
+                    raise FactConflict(
+                        'number or interval %d..%d already has a terminal state'
+                        % (lo, hi))
+
+            # 2) Number ownership of other active ingests.
+            for other_id, _kind, lo, hi in self._active_ingest_spans(db):
+                for clo, chi in candidate:
+                    if clo <= hi and chi >= lo:
+                        raise IngestConflict(
+                            'request overlaps active ingest %r' % other_id)
+
+            # 3) Whole-batch receive quota (already-committed post-line bodies
+            #    plus every active ingest declaration).
+            quota_used = (self._quota_committed_bytes(db)
+                          + self._active_ingest_bytes(db))
+            if quota_used + total_bytes > self._meta(db)['byte_limit']:
+                raise CapacityExceeded('payload byte limit exceeded by ingest')
+
+            # 4) Choose one volume that can hold the whole batch after other
+            #    active ingests' occupancy; rules mirror settle().
+            rows = db.execute(
+                'SELECT name, capacity, state FROM rf_volumes ORDER BY name'
+            ).fetchall()
+            by_name = {name: (capacity, state)
+                       for name, capacity, state in rows}
+            if volume is not None:
+                if volume not in by_name:
+                    raise VolumeUnavailable('unknown volume %r' % volume)
+                capacity, state = by_name[volume]
+                if state != _VOLUME_ACTIVE:
+                    raise VolumeUnavailable(
+                        'volume %r cannot accept new ingest bodies' % volume)
+                free_total = sum(
+                    end - start for start, end
+                    in self._free_intervals(db, volume, capacity))
+                available = free_total - self._active_ingest_bytes(db, volume)
+                if available < total_bytes:
+                    raise VolumeCapacityExceeded(
+                        'volume %r has only %d of %d writable bytes'
+                        ' (%d reserved by active ingests)'
+                        % (volume, available, total_bytes,
+                           self._active_ingest_bytes(db, volume)))
+                chosen = volume
             else:
-                digest = None
-            db.execute('INSERT INTO rf_facts VALUES(?,?,?,?,?,?)',
-                       (kind, lo, hi, grant_id, digest, None))
+                chosen = None
+                for name, capacity, state in rows:
+                    if state != _VOLUME_ACTIVE:
+                        continue
+                    free_total = sum(
+                        end - start for start, end
+                        in self._free_intervals(db, name, capacity))
+                    if (free_total - self._active_ingest_bytes(db, name)
+                            >= total_bytes):
+                        chosen = name
+                        break
+                if chosen is None:
+                    raise VolumeCapacityExceeded(
+                        'no active volume can hold the %d-byte ingest batch'
+                        % total_bytes)
+
+            cursor = db.execute(
+                'INSERT INTO rf_ingests (ingest_id, grant_id, volume, '
+                'requested_volume, state, total_bytes, created_at) '
+                'VALUES (?,?,?,?,?,?,?)',
+                (ingest_id, grant_id, chosen, volume, _INGEST_ACTIVE,
+                 total_bytes, time.time()))
+            uid = cursor.lastrowid
+            db.executemany(
+                'INSERT INTO rf_ingest_items (ingest_uid, kind, lo, hi, '
+                'length, digest) VALUES (?,?,?,?,?,?)',
+                [(uid, _DATA, number, number, length, digest)
+                 for number, length, digest in data])
+            db.executemany(
+                'INSERT INTO rf_ingest_items (ingest_uid, kind, lo, hi, '
+                'length, digest) VALUES (?,?,?,?,?,NULL)',
+                [(uid, _UNUSED, lo, hi, 0) for lo, hi in spans])
+            return chosen
+
+    def append_ingest(self, ingest_id, number, offset, payload):
+        """Store one 1024-byte-unit chunk of a declared record.
+
+        ``offset`` is the zero-based unit index (byte offset ``offset*1024``);
+        the payload length must be ``min(1024, declared_length - offset*1024)``.
+        Chunks may arrive out of order.  Replaying the same chunk with the same
+        bytes succeeds; different bytes raise :class:`IngestConflict`.
+        """
+        _check_identity(ingest_id)
+        with self._tx() as db:
+            self._create_ingest_tables(db)
+            row = db.execute(
+                'SELECT uid, state FROM rf_ingests WHERE ingest_id=?',
+                (ingest_id,)).fetchone()
+            if row is None:
+                raise UnknownIngest(ingest_id)
+            uid, state = row
+            if state != _INGEST_ACTIVE:
+                raise IngestClosed(
+                    'ingest %r is not accepting chunks' % ingest_id)
+            if not _is_int(number) or not 1 <= number <= MAX_ID:
+                raise ValueError('invalid ingest record number')
+            if not _is_int(offset) or offset < 0:
+                raise ValueError(
+                    'offset must be a nonnegative 1024-byte unit index')
+            if type(payload) is not bytes:
+                raise ValueError('payload must be bytes')
+            item = db.execute(
+                'SELECT length FROM rf_ingest_items '
+                'WHERE ingest_uid=? AND kind=? AND lo=?',
+                (uid, _DATA, number)).fetchone()
+            if item is None:
+                raise ValueError(
+                    'number %d is not a declared record of ingest %r'
+                    % (number, ingest_id))
+            length = item[0]
+            byte_start = offset * _INGEST_CHUNK_UNIT
+            if byte_start >= length:
+                raise ValueError(
+                    'offset %d is beyond the declared %d bytes of number %d'
+                    % (offset, length, number))
+            expected = min(_INGEST_CHUNK_UNIT, length - byte_start)
+            if len(payload) != expected:
+                raise ValueError(
+                    'chunk for number %d at offset unit %d must be %d bytes'
+                    % (number, offset, expected))
+            part = db.execute(
+                'SELECT payload FROM rf_ingest_parts '
+                'WHERE ingest_uid=? AND lo_num=? AND unit=?',
+                (uid, number, offset)).fetchone()
+            if part is not None:
+                if part[0] == payload:
+                    return None
+                raise IngestConflict(
+                    'chunk for number %d at unit %d was already received '
+                    'with different bytes' % (number, offset))
+            db.execute(
+                'INSERT INTO rf_ingest_parts '
+                '(ingest_uid, lo_num, unit, payload) VALUES (?,?,?,?)',
+                (uid, number, offset, payload))
+            return None
+
+    def finish_ingest(self, ingest_id):
+        """Verify every body and publish the whole batch as terminal facts.
+
+        Returns the selected volume name.  Missing chunks raise
+        :class:`IngestIncomplete`; a digest mismatch raises
+        :class:`IngestDigestMismatch`; both leave the receive state intact.
+        A successful finish is idempotent across processes and returns the
+        original volume.
+        """
+        _check_identity(ingest_id)
+        with self._tx() as db:
+            self._create_ingest_tables(db)
+            row = db.execute(
+                'SELECT uid, grant_id, volume, state FROM rf_ingests '
+                'WHERE ingest_id=?', (ingest_id,)).fetchone()
+            if row is None:
+                raise UnknownIngest(ingest_id)
+            uid, grant_id, chosen, state = row
+            if state == _INGEST_FINISHED:
+                return chosen
+            if state == _INGEST_CANCELLED:
+                raise IngestClosed('ingest %r was cancelled' % ingest_id)
+
+            records = db.execute(
+                'SELECT lo, length, digest FROM rf_ingest_items '
+                'WHERE ingest_uid=? AND kind=? ORDER BY lo',
+                (uid, _DATA)).fetchall()
+            assembled = []
+            for number, length, expected_digest in records:
+                unit_count = (length + _INGEST_CHUNK_UNIT - 1) // _INGEST_CHUNK_UNIT
+                stored_units = dict(db.execute(
+                    'SELECT unit, payload FROM rf_ingest_parts '
+                    'WHERE ingest_uid=? AND lo_num=?', (uid, number)).fetchall())
+                body = bytearray()
+                complete = True
+                for unit in range(unit_count):
+                    expected_len = min(
+                        _INGEST_CHUNK_UNIT, length - unit * _INGEST_CHUNK_UNIT)
+                    piece = stored_units.get(unit)
+                    if piece is None or len(piece) != expected_len:
+                        complete = False
+                        break
+                    body.extend(piece)
+                if not complete or len(body) != length:
+                    raise IngestIncomplete(
+                        'ingest %r is missing chunks for number %d'
+                        % (ingest_id, number))
+                assembled.append((number, bytes(body), expected_digest))
+
+            for number, body, expected_digest in assembled:
+                if hashlib.sha256(body).digest() != expected_digest:
+                    raise IngestDigestMismatch(
+                        'number %d body does not match its declared SHA-256'
+                        % number)
+
+            # Quota and volume occupancy were acquired at begin; write the
+            # bytes into the chosen volume's current writable holes/tail.
+            self._write_payloads_to_volume(
+                db, chosen, [(number, body) for number, body, _d in assembled])
+
+            for number, body, _expected in assembled:
+                digest = hashlib.sha256(body).digest()
+                db.execute('INSERT INTO rf_facts VALUES(?,?,?,?,?,?)',
+                           (_DATA, number, number, grant_id, digest, None))
+            for lo, hi in db.execute(
+                    'SELECT lo, hi FROM rf_ingest_items '
+                    'WHERE ingest_uid=? AND kind=? ORDER BY lo',
+                    (uid, _UNUSED)).fetchall():
+                db.execute('INSERT INTO rf_facts VALUES(?,?,?,?,?,?)',
+                           (_UNUSED, lo, hi, grant_id, None, None))
+
+            db.execute('DELETE FROM rf_ingest_parts WHERE ingest_uid=?', (uid,))
+            db.execute(
+                'UPDATE rf_ingests SET state=?, closed_at=? WHERE uid=?',
+                (_INGEST_FINISHED, time.time(), uid))
+            reserved = db.execute(
+                'SELECT last_reserved FROM sequence WHERE id=1').fetchone()[0]
+            self._advance_ready(db, reserved)
+            return chosen
+
+    def cancel_ingest(self, ingest_id):
+        """Abandon a receiving ingest and release its numbers and quota.
+
+        Cancelling is idempotent.  No ``unused`` terminal fact is created;
+        the declared numbers and volume/quota occupancy are immediately
+        available to ordinary producers.
+        """
+        _check_identity(ingest_id)
+        with self._tx() as db:
+            self._create_ingest_tables(db)
+            row = db.execute(
+                'SELECT uid, state FROM rf_ingests WHERE ingest_id=?',
+                (ingest_id,)).fetchone()
+            if row is None:
+                raise UnknownIngest(ingest_id)
+            uid, state = row
+            if state == _INGEST_CANCELLED:
+                return None
+            if state == _INGEST_FINISHED:
+                raise IngestClosed(
+                    'ingest %r already finished' % ingest_id)
+            db.execute('DELETE FROM rf_ingest_parts WHERE ingest_uid=?', (uid,))
+            db.execute(
+                'UPDATE rf_ingests SET state=?, closed_at=? WHERE uid=?',
+                (_INGEST_CANCELLED, time.time(), uid))
+            return None
 
     # ------------------------------------------------------------------ status
     def _live_bytes(self, db):
@@ -1309,6 +1853,7 @@ class RangeFeed:
         if self._store_mode != _STORE_VOLUME:
             return {}
         with self._tx() as db:
+            self._create_ingest_tables(db)
             self._release_dead(db)
             report = {}
             rows = db.execute(
@@ -1320,6 +1865,9 @@ class RangeFeed:
                 reserved_total = db.execute(
                     'SELECT COALESCE(SUM(length), 0) FROM rf_reservations WHERE volume=?',
                     (name,)).fetchone()[0]
+                # Active ingests have reserved their declared body length on
+                # the chosen volume even though no extents/facts exist yet.
+                reserved_total += self._active_ingest_bytes(db, name)
                 writable = (capacity - used - reserved_total
                             if state == _VOLUME_ACTIVE else 0)
                 report[name] = {
@@ -1336,10 +1884,15 @@ class RangeFeed:
             raise VolumeUnavailable('this database has no volumes')
         _check_identity(volume)
         with self._tx() as db:
+            self._create_ingest_tables(db)
             if self._clone_pending_uids(db):
                 raise CloneBusy(
                     'a clone cross-section is still unfinished; volume '
                     'retirement resumes once the clone is published')
+            if self._active_ingest_count(db):
+                raise IngestUnavailable(
+                    'an ingest is still receiving; finish or cancel it '
+                    'before retiring a volume')
             target = db.execute(
                 'SELECT state, capacity FROM rf_volumes WHERE name=?',
                 (volume,)).fetchone()
