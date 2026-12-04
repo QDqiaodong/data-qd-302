@@ -22,6 +22,7 @@ import hashlib
 import os
 import sqlite3
 import threading
+import time
 from contextlib import closing, contextmanager
 
 from sequence import MAX_ID, Exhausted
@@ -31,6 +32,7 @@ __all__ = [
     'GrantConflict', 'UnknownGrant', 'FactConflict', 'CapacityExceeded',
     'HistoryPruned', 'NotReady', 'ViewConflict', 'ViewLimit', 'UnknownView',
     'VolumeUnavailable', 'VolumeCapacityExceeded',
+    'CloneBusy', 'CloneConflict', 'UnknownClone',
 ]
 
 _SCHEMA_VERSION = 1
@@ -53,6 +55,15 @@ _VOLUME_NAME_STATE = {value: key for key, value in _VOLUME_STATE_NAME.items()}
 
 _MIN_VOLUME_BYTES = 4096
 _MAX_VOLUME_BYTES = 1048576
+
+# Online clone cross-sections (two-volume mode only).
+_CLONE_PENDING = 1
+_CLONE_PUBLISHED = 2
+_CLONE_IDENTITY_LIMIT = 8
+
+# Sentinel: an omitted ceiling/byte_limit on reopen inherits the persisted
+# value instead of being compared against the historical default.
+_AUTO_SETTING = object()
 
 
 class RangefeedError(Exception):
@@ -101,6 +112,18 @@ class VolumeUnavailable(RangefeedError):
 
 class VolumeCapacityExceeded(CapacityExceeded):
     """The selected volume cannot hold a batch, or migration does not fit."""
+
+
+class CloneBusy(RangefeedError):
+    """A clone cross-section is still unfinished, or the clone slot is full."""
+
+
+class CloneConflict(RangefeedError):
+    """A clone identity is rebound to another target, or the target exists."""
+
+
+class UnknownClone(RangefeedError):
+    """No clone cross-section with the given identity was ever begun."""
 
 
 def _check_identity(value):
@@ -197,19 +220,32 @@ def _validate_volumes_arg(volumes):
 
 
 class RangeFeed:
-    def __init__(self, path, *, ceiling=MAX_ID, byte_limit=262144, volumes=None):
-        if not _is_int(ceiling) or not 1 <= ceiling <= MAX_ID:
+    def __init__(self, path, *, ceiling=_AUTO_SETTING, byte_limit=_AUTO_SETTING,
+                 volumes=None):
+        ceiling_auto = ceiling is _AUTO_SETTING
+        byte_limit_auto = byte_limit is _AUTO_SETTING
+        if not ceiling_auto and (not _is_int(ceiling) or not 1 <= ceiling <= MAX_ID):
             raise ValueError('invalid ceiling')
-        if not _is_int(byte_limit) or not 1 <= byte_limit <= 262144:
+        if (not byte_limit_auto
+                and (not _is_int(byte_limit) or not 1 <= byte_limit <= 262144)):
             raise ValueError('invalid byte_limit')
+        # Values used when initialising a brand-new database and the caller
+        # did not name the setting.
+        init_ceiling = MAX_ID if ceiling_auto else ceiling
+        init_byte_limit = 262144 if byte_limit_auto else byte_limit
         self.path = path
         self._volume_files = {}
         with self._tx() as db:
             db.execute('CREATE TABLE IF NOT EXISTS sequence (id INTEGER PRIMARY KEY CHECK(id=1), '
                        'ceiling INTEGER NOT NULL, last_reserved INTEGER NOT NULL)')
-            db.execute('INSERT OR IGNORE INTO sequence VALUES (1,?,0)', (ceiling,))
+            db.execute('INSERT OR IGNORE INTO sequence VALUES (1,?,0)', (init_ceiling,))
             row = db.execute('SELECT ceiling FROM sequence WHERE id=1').fetchone()
-            if row[0] != ceiling:
+            if ceiling_auto:
+                # Reopening an existing namespace inherits its persisted ceiling
+                # (this is what lets a published clone be opened with just its
+                # path); an explicitly supplied ceiling is still checked.
+                ceiling = row[0]
+            elif row[0] != ceiling:
                 raise ValueError('ceiling differs from existing allocator')
 
             tables = {name for (name,) in db.execute(
@@ -218,16 +254,18 @@ class RangeFeed:
                 prepared = _validate_volumes_arg(volumes) if volumes is not None else None
                 if prepared is None:
                     self._store_mode = _STORE_SQLITE
-                    self._create(db, byte_limit)
+                    self._create(db, init_byte_limit)
                 else:
                     self._store_mode = _STORE_VOLUME
-                    self._create_volume(db, byte_limit, prepared)
+                    self._create_volume(db, init_byte_limit, prepared)
                     self._bind_volumes(db, None)
                 return
             meta = self._meta(db)
             if meta.get('version') != _SCHEMA_VERSION:
                 raise ValueError('unsupported rangefeed schema version')
-            if meta['byte_limit'] != byte_limit:
+            if byte_limit_auto:
+                byte_limit = meta['byte_limit']
+            elif meta['byte_limit'] != byte_limit:
                 raise ValueError('byte_limit differs from existing database')
             self._store_mode = meta.get('storage', _STORE_SQLITE)
             if self._store_mode == _STORE_VOLUME:
@@ -440,6 +478,12 @@ class RangeFeed:
 
     def _release_dead(self, db):
         """Drop extents and reservations of numbers nobody must retain anymore."""
+        # A pending clone owns a fixed cross-section.  Before any cross-section
+        # body's extent is deleted (and its offsets later reused), spill the
+        # exact snapshot bytes into a ``<db>.clone-*`` side file.  This is the
+        # only moment the source bytes can still be captured; clone progress
+        # itself is tracked in SQLite and never counts as volume occupancy.
+        self._spill_clone_bodies(db)
         retained = self._retained_clause()
         db.execute(
             'DELETE FROM rf_extents WHERE lo_num NOT IN ('
@@ -456,6 +500,559 @@ class RangeFeed:
             'SELECT e.lo_num FROM rf_extents AS e '
             'JOIN rf_volumes AS v ON v.name=e.volume AND v.state=?)',
             (_VOLUME_DRAINING,))
+
+    # ------------------------------------------------------------- online clone
+    @staticmethod
+    def _ensure_clone_tables(db):
+        # Individual statements keep the caller's BEGIN IMMEDIATE transaction
+        # alive (executescript would commit it implicitly).
+        for statement in (
+                '''CREATE TABLE IF NOT EXISTS rf_clones (
+                    uid INTEGER PRIMARY KEY,
+                    clone_id TEXT NOT NULL UNIQUE,
+                    state INTEGER NOT NULL,
+                    destination TEXT,
+                    staging_path TEXT,
+                    total INTEGER NOT NULL DEFAULT 0,
+                    copied INTEGER NOT NULL DEFAULT 0,
+                    reserved INTEGER NOT NULL,
+                    ready INTEGER NOT NULL,
+                    pruned INTEGER NOT NULL,
+                    ceiling INTEGER NOT NULL,
+                    byte_limit INTEGER NOT NULL,
+                    created_at REAL NOT NULL)''',
+                '''CREATE TABLE IF NOT EXISTS rf_clone_snap_sequence (
+                    clone_uid INTEGER PRIMARY KEY,
+                    ceiling INTEGER NOT NULL,
+                    last_reserved INTEGER NOT NULL)''',
+                '''CREATE TABLE IF NOT EXISTS rf_clone_snap_meta (
+                    clone_uid INTEGER NOT NULL,
+                    key TEXT NOT NULL,
+                    value INTEGER NOT NULL)''',
+                '''CREATE TABLE IF NOT EXISTS rf_clone_snap_grants (
+                    clone_uid INTEGER NOT NULL,
+                    grant_id TEXT NOT NULL,
+                    lo INTEGER NOT NULL,
+                    hi INTEGER NOT NULL,
+                    size INTEGER NOT NULL)''',
+                '''CREATE TABLE IF NOT EXISTS rf_clone_snap_facts (
+                    clone_uid INTEGER NOT NULL,
+                    kind INTEGER NOT NULL,
+                    lo INTEGER NOT NULL,
+                    hi INTEGER NOT NULL,
+                    grant_id TEXT NOT NULL,
+                    digest BLOB)''',
+                '''CREATE TABLE IF NOT EXISTS rf_clone_snap_views (
+                    clone_uid INTEGER NOT NULL,
+                    view_id TEXT NOT NULL,
+                    start INTEGER NOT NULL,
+                    stop INTEGER NOT NULL,
+                    end INTEGER NOT NULL,
+                    closed INTEGER NOT NULL)''',
+                '''CREATE TABLE IF NOT EXISTS rf_clone_snap_view_refs (
+                    clone_uid INTEGER NOT NULL,
+                    view_id TEXT NOT NULL,
+                    lo INTEGER NOT NULL)''',
+                '''CREATE TABLE IF NOT EXISTS rf_clone_snap_volumes (
+                    clone_uid INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    capacity INTEGER NOT NULL,
+                    tail INTEGER NOT NULL,
+                    state INTEGER NOT NULL)''',
+                '''CREATE TABLE IF NOT EXISTS rf_clone_snap_extents (
+                    clone_uid INTEGER NOT NULL,
+                    volume TEXT NOT NULL,
+                    lo_num INTEGER NOT NULL,
+                    off INTEGER NOT NULL,
+                    length INTEGER NOT NULL)''',
+                '''CREATE TABLE IF NOT EXISTS rf_clone_body_progress (
+                    clone_uid INTEGER NOT NULL,
+                    lo_num INTEGER NOT NULL,
+                    digest BLOB,
+                    PRIMARY KEY (clone_uid, lo_num)) WITHOUT ROWID''',
+                '''CREATE TABLE IF NOT EXISTS rf_clone_staging (
+                    clone_uid INTEGER NOT NULL,
+                    lo_num INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    length INTEGER NOT NULL,
+                    digest BLOB,
+                    PRIMARY KEY (clone_uid, lo_num)) WITHOUT ROWID'''):
+            db.execute(statement)
+
+    @staticmethod
+    def _clone_tables_present(db):
+        return db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rf_clones'"
+        ).fetchone() is not None
+
+    @staticmethod
+    def _clone_pending_uids(db):
+        if not RangeFeed._clone_tables_present(db):
+            return []
+        return [row[0] for row in db.execute(
+            'SELECT uid FROM rf_clones WHERE state=? ORDER BY uid',
+            (_CLONE_PENDING,)).fetchall()]
+
+    @staticmethod
+    def _clone_target_filename(name):
+        """File name inside the delivered clone directory for a volume name."""
+        if (isinstance(name, str) and name and name not in ('.', '..')
+                and '/' not in name and '\\' not in name
+                and '\x00' not in name
+                and len(name.encode('utf-8')) <= 200):
+            return name
+        return 'vol-' + hashlib.sha256(name.encode('utf-8')).hexdigest()[:24] + '.bin'
+
+    @staticmethod
+    def _validate_clone_destination(destination):
+        if not isinstance(destination, (str, bytes, os.PathLike)):
+            raise ValueError('destination must be an absolute directory path')
+        raw = os.fspath(destination)
+        if isinstance(raw, bytes) or not isinstance(raw, str) or not raw:
+            raise ValueError('destination must be a nonempty str path')
+        if not os.path.isabs(raw):
+            raise ValueError('destination must be an absolute path: %r' % raw)
+        return os.path.abspath(raw)
+
+    @staticmethod
+    def _fsync_directory(path):
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            # Some filesystems do not support directory fsync; the file data
+            # and SQLite commits are already durable.
+            pass
+        finally:
+            os.close(fd)
+
+    def _read_chunk_payload(self, chunks):
+        """Assemble one logical payload from ``(volume, off, length)`` chunks."""
+        payload = bytearray()
+        for volume, off, length in chunks:
+            handle = self._volume_file(volume)
+            handle.seek(off)
+            got = handle.read(length)
+            if len(got) != length:
+                raise OSError('short read from volume %r' % volume)
+            payload.extend(got)
+        return bytes(payload)
+
+    def _spill_clone_bodies(self, db):
+        """Preserve cross-section bytes whose extents are about to be deleted.
+
+        Runs inside the same transaction as ``_release_dead``, before its
+        DELETEs.  Each displaced snapshot body is written once to a deterministic
+        ``<source-db>.clone-c<uid>-n<number>.body`` file and recorded in SQLite.
+        The total logical length of these files for one clone is bounded by the
+        snapshot extents, hence by the sum of the two source volume capacities.
+        """
+        uids = self._clone_pending_uids(db)
+        if not uids:
+            return
+        retained = self._retained_clause()
+        dead_numbers = {row[0] for row in db.execute(
+            'SELECT DISTINCT e.lo_num FROM rf_extents AS e WHERE e.lo_num NOT IN ('
+            'SELECT f.lo FROM rf_facts AS f WHERE f.kind=? AND ' + retained + ')',
+            (_DATA,)).fetchall()}
+        for uid in uids:
+            staged = {row[0] for row in db.execute(
+                'SELECT lo_num FROM rf_clone_staging WHERE clone_uid=?', (uid,))}
+            bodies = [row[0] for row in db.execute(
+                'SELECT DISTINCT lo_num FROM rf_clone_snap_extents '
+                'WHERE clone_uid=? ORDER BY lo_num', (uid,)).fetchall()]
+            for number in bodies:
+                if number in staged or number not in dead_numbers:
+                    continue
+                chunks = db.execute(
+                    'SELECT volume, off, length FROM rf_clone_snap_extents '
+                    'WHERE clone_uid=? AND lo_num=? ORDER BY volume, off',
+                    (uid, number)).fetchall()
+                payload = self._read_chunk_payload(chunks)
+                digest_row = db.execute(
+                    'SELECT digest FROM rf_clone_snap_facts '
+                    'WHERE clone_uid=? AND kind=? AND lo=?',
+                    (uid, _DATA, number)).fetchone()
+                expected = digest_row[0] if digest_row is not None else None
+                actual = hashlib.sha256(payload).digest()
+                if expected is not None and expected != actual:
+                    raise OSError(
+                        'clone cross-section body %d no longer matches its '
+                        'committed digest' % number)
+                spill_path = '%s.clone-c%d-n%d.body' % (self.path, uid, number)
+                with open(spill_path, 'wb') as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                db.execute(
+                    'INSERT INTO rf_clone_staging'
+                    '(clone_uid, lo_num, path, length, digest) VALUES(?,?,?,?,?)',
+                    (uid, number, spill_path, len(payload),
+                     expected if expected is not None else actual))
+
+    def begin_clone(self, clone_id):
+        """Pin a durable cross-section of this two-volume library.
+
+        Returns ``{'reserved', 'ready', 'pruned'}`` at the pinned point.  The
+        call only records metadata: it never reads, copies or pre-allocates
+        payload bytes and never touches a target directory.  Replaying the same
+        identity returns the original point, even after the clone is published.
+        """
+        _check_identity(clone_id)
+        with self._tx() as db:
+            self._ensure_clone_tables(db)
+            existing = db.execute(
+                'SELECT reserved, ready, pruned FROM rf_clones WHERE clone_id=?',
+                (clone_id,)).fetchone()
+            if existing is not None:
+                return {'reserved': existing[0],
+                        'ready': existing[1],
+                        'pruned': existing[2]}
+            identity_count = db.execute(
+                'SELECT COUNT(*) FROM rf_clones').fetchone()[0]
+            if identity_count >= _CLONE_IDENTITY_LIMIT:
+                raise CloneBusy(
+                    'at most %d clone identities are accepted per library'
+                    % _CLONE_IDENTITY_LIMIT)
+            if self._clone_pending_uids(db):
+                raise CloneBusy(
+                    'another clone cross-section is still unfinished')
+            if self._store_mode != _STORE_VOLUME:
+                raise VolumeUnavailable(
+                    'begin_clone requires the two-volume payload mode')
+            volume_rows = db.execute(
+                'SELECT name, path, capacity, tail, state FROM rf_volumes '
+                'ORDER BY name').fetchall()
+            if (len(volume_rows) != 2
+                    or any(row[4] != _VOLUME_ACTIVE for row in volume_rows)):
+                raise VolumeUnavailable(
+                    'begin_clone requires both bound volumes to be active')
+
+            ceiling, reserved = db.execute(
+                'SELECT ceiling, last_reserved FROM sequence WHERE id=1'
+            ).fetchone()
+            ready = self._advance_ready(db, reserved)
+            meta = self._meta(db)
+            pruned = meta['pruned']
+            byte_limit = meta['byte_limit']
+
+            cursor = db.execute(
+                'INSERT INTO rf_clones (clone_id, state, destination, '
+                'staging_path, total, copied, reserved, ready, pruned, '
+                'ceiling, byte_limit, created_at) '
+                'VALUES (?,?,NULL,NULL,0,0,?,?,?,?,?,?)',
+                (clone_id, _CLONE_PENDING, reserved, ready, pruned,
+                 ceiling, byte_limit, time.time()))
+            uid = cursor.lastrowid
+            db.execute(
+                'INSERT INTO rf_clone_snap_sequence VALUES(?,?,?)',
+                (uid, ceiling, reserved))
+            db.executemany(
+                'INSERT INTO rf_clone_snap_meta VALUES(?,?,?)',
+                [(uid, key, value) for key, value in meta.items()])
+            db.executemany(
+                'INSERT INTO rf_clone_snap_grants VALUES(?,?,?,?,?)',
+                [(uid, *row) for row in db.execute(
+                    'SELECT grant_id, lo, hi, size FROM rf_grants').fetchall()])
+            db.executemany(
+                'INSERT INTO rf_clone_snap_facts VALUES(?,?,?,?,?,?)',
+                [(uid, *row) for row in db.execute(
+                    'SELECT kind, lo, hi, grant_id, digest FROM rf_facts'
+                ).fetchall()])
+            db.executemany(
+                'INSERT INTO rf_clone_snap_views VALUES(?,?,?,?,?,?)',
+                [(uid, *row) for row in db.execute(
+                    'SELECT view_id, start, stop, end, closed FROM rf_views'
+                ).fetchall()])
+            db.executemany(
+                'INSERT INTO rf_clone_snap_view_refs VALUES(?,?,?)',
+                [(uid, *row) for row in db.execute(
+                    'SELECT view_id, lo FROM rf_view_refs').fetchall()])
+            db.executemany(
+                'INSERT INTO rf_clone_snap_volumes VALUES(?,?,?,?,?,?)',
+                [(uid, *row) for row in volume_rows])
+            db.executemany(
+                'INSERT INTO rf_clone_snap_extents VALUES(?,?,?,?,?)',
+                [(uid, *row) for row in db.execute(
+                    'SELECT volume, lo_num, off, length FROM rf_extents '
+                    'ORDER BY volume, lo_num, off').fetchall()])
+            total = db.execute(
+                'SELECT COUNT(DISTINCT lo_num) FROM rf_clone_snap_extents '
+                'WHERE clone_uid=?', (uid,)).fetchone()[0]
+            db.execute('UPDATE rf_clones SET total=? WHERE uid=?', (total, uid))
+            return {'reserved': reserved, 'ready': ready, 'pruned': pruned}
+
+    def _prepare_clone_target_volumes(self, db, uid, staging):
+        """Create (or reuse after a crash) the two fixed-length target volumes."""
+        rows = db.execute(
+            'SELECT name, capacity FROM rf_clone_snap_volumes '
+            'WHERE clone_uid=? ORDER BY name', (uid,)).fetchall()
+        paths = {}
+        for name, capacity in rows:
+            filename = self._clone_target_filename(name)
+            path = os.path.join(staging, filename)
+            if not os.path.exists(path):
+                with open(path, 'wb') as handle:
+                    handle.truncate(capacity)
+            elif os.path.getsize(path) != capacity:
+                raise OSError(
+                    'clone target volume %r has wrong size' % filename)
+            paths[name] = path
+        return paths
+
+    @staticmethod
+    def _open_clone_target_handles(paths):
+        return {name: open(path, 'r+b', buffering=0)
+                for name, path in paths.items()}
+
+    def _clone_body_bytes(self, db, uid, number):
+        """Return the exact cross-section payload for one snapshot body."""
+        staged = db.execute(
+            'SELECT path, length FROM rf_clone_staging '
+            'WHERE clone_uid=? AND lo_num=?', (uid, number)).fetchone()
+        if staged is not None:
+            path, length = staged
+            with open(path, 'rb') as handle:
+                payload = handle.read()
+            if len(payload) != length:
+                raise OSError('clone spill file for body %d is truncated' % number)
+        else:
+            chunks = db.execute(
+                'SELECT volume, off, length FROM rf_clone_snap_extents '
+                'WHERE clone_uid=? AND lo_num=? ORDER BY volume, off',
+                (uid, number)).fetchall()
+            payload = self._read_chunk_payload(chunks)
+        digest_row = db.execute(
+            'SELECT digest FROM rf_clone_snap_facts '
+            'WHERE clone_uid=? AND kind=? AND lo=?',
+            (uid, _DATA, number)).fetchone()
+        expected = digest_row[0] if digest_row is not None else None
+        if expected is not None and hashlib.sha256(payload).digest() != expected:
+            raise OSError('clone body %d failed its digest check' % number)
+        return payload
+
+    @staticmethod
+    def _write_clone_body(handles, db, uid, number, payload):
+        """Write one body's chunks at the snapshot offsets in target volumes."""
+        chunks = db.execute(
+            'SELECT volume, off, length FROM rf_clone_snap_extents '
+            'WHERE clone_uid=? AND lo_num=? ORDER BY volume, off',
+            (uid, number)).fetchall()
+        cursor = 0
+        for volume, off, length in chunks:
+            piece = payload[cursor:cursor + length]
+            if len(piece) != length:
+                raise OSError('clone body %d layout is inconsistent' % number)
+            handle = handles[volume]
+            handle.seek(off)
+            handle.write(piece)
+            cursor += length
+        for handle in handles.values():
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def _build_clone_database(self, db, uid, staging, destination):
+        """Materialise ``staging/feed.db`` as an independent source-shaped copy."""
+        clone_row = db.execute(
+            'SELECT ceiling, byte_limit, ready, pruned, reserved '
+            'FROM rf_clones WHERE uid=?', (uid,)).fetchone()
+        ceiling, byte_limit, snap_ready, snap_pruned, snap_reserved = clone_row
+        volumes = db.execute(
+            'SELECT name, path, capacity, tail, state FROM rf_clone_snap_volumes '
+            'WHERE clone_uid=? ORDER BY name', (uid,)).fetchall()
+        volume_arg = {}
+        for name, _path, capacity, _tail, _state in volumes:
+            volume_arg[name] = os.path.join(
+                staging, self._clone_target_filename(name))
+        staging_db = os.path.join(staging, 'feed.db')
+        if os.path.exists(staging_db):
+            # Rebuild deterministically; every body write is idempotent at the
+            # same snapshot offsets anyway.
+            os.remove(staging_db)
+        builder = RangeFeed(staging_db, ceiling=ceiling,
+                            byte_limit=byte_limit, volumes=volume_arg)
+        try:
+            with builder._tx() as target_db:
+                target_db.execute(
+                    "UPDATE rf_meta SET value=? WHERE key='ready'", (snap_ready,))
+                target_db.execute(
+                    "UPDATE rf_meta SET value=? WHERE key='pruned'", (snap_pruned,))
+                target_db.execute(
+                    'UPDATE sequence SET last_reserved=? WHERE id=1',
+                    (snap_reserved,))
+                target_db.execute('DELETE FROM rf_grants')
+                target_db.executemany(
+                    'INSERT INTO rf_grants (grant_id, lo, hi, size) '
+                    'VALUES (?,?,?,?)',
+                    db.execute(
+                        'SELECT grant_id, lo, hi, size FROM rf_clone_snap_grants '
+                        'WHERE clone_uid=?', (uid,)).fetchall())
+                target_db.execute('DELETE FROM rf_facts')
+                target_db.executemany(
+                    'INSERT INTO rf_facts (kind, lo, hi, grant_id, digest, payload) '
+                    'VALUES (?,?,?,?,?,NULL)',
+                    db.execute(
+                        'SELECT kind, lo, hi, grant_id, digest '
+                        'FROM rf_clone_snap_facts WHERE clone_uid=?',
+                        (uid,)).fetchall())
+                target_db.execute('DELETE FROM rf_views')
+                target_db.executemany(
+                    'INSERT INTO rf_views (view_id, start, stop, end, closed) '
+                    'VALUES (?,?,?,?,?)',
+                    db.execute(
+                        'SELECT view_id, start, stop, end, closed '
+                        'FROM rf_clone_snap_views WHERE clone_uid=?',
+                        (uid,)).fetchall())
+                target_db.execute('DELETE FROM rf_view_refs')
+                target_db.executemany(
+                    'INSERT INTO rf_view_refs (view_id, lo) VALUES (?,?)',
+                    db.execute(
+                        'SELECT view_id, lo FROM rf_clone_snap_view_refs '
+                        'WHERE clone_uid=?', (uid,)).fetchall())
+                for name, _src_path, _capacity, tail, state in volumes:
+                    final_path = os.path.join(
+                        destination, self._clone_target_filename(name))
+                    target_db.execute(
+                        'UPDATE rf_volumes SET path=?, tail=?, state=? '
+                        'WHERE name=?', (final_path, tail, state, name))
+                target_db.execute('DELETE FROM rf_extents')
+                target_db.executemany(
+                    'INSERT INTO rf_extents (volume, lo_num, off, length) '
+                    'VALUES (?,?,?,?)',
+                    db.execute(
+                        'SELECT volume, lo_num, off, length '
+                        'FROM rf_clone_snap_extents WHERE clone_uid=?',
+                        (uid,)).fetchall())
+        finally:
+            builder.close()
+
+    def _finish_clone_publication(self, db, uid, destination):
+        """Mark the clone published and release every source-side spill file."""
+        for (path,) in db.execute(
+                'SELECT path FROM rf_clone_staging WHERE clone_uid=?', (uid,)):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+        db.execute('DELETE FROM rf_clone_staging WHERE clone_uid=?', (uid,))
+        copied = db.execute(
+            'SELECT COUNT(*) FROM rf_clone_body_progress WHERE clone_uid=?',
+            (uid,)).fetchone()[0]
+        db.execute(
+            'UPDATE rf_clones SET state=?, destination=?, copied=? WHERE uid=?',
+            (_CLONE_PUBLISHED, destination, copied, uid))
+        return copied, True
+
+    def clone_step(self, clone_id, destination, *, limit=64):
+        """Copy up to ``limit`` cross-section bodies toward ``destination``.
+
+        Returns ``(copied, published)`` where ``copied`` is the cumulative
+        number of confirmed snapshot bodies and ``published`` is true once the
+        whole runnable directory has been atomically delivered.  Progress is
+        durable in the source SQLite file, so the call may be retried from a
+        different process with the same bound destination.
+        """
+        _check_identity(clone_id)
+        if not _is_int(limit) or not 1 <= limit <= 64:
+            raise ValueError('limit must be an integer between 1 and 64')
+        dest = self._validate_clone_destination(destination)
+        with self._tx() as db:
+            if not self._clone_tables_present(db):
+                raise UnknownClone(clone_id)
+            row = db.execute(
+                'SELECT uid, state, destination, staging_path, total, copied '
+                'FROM rf_clones WHERE clone_id=?', (clone_id,)).fetchone()
+            if row is None:
+                raise UnknownClone(clone_id)
+            uid, state, bound_dest, staging_path, total, stored_copied = row
+            if bound_dest is not None and bound_dest != dest:
+                raise CloneConflict(
+                    'clone %r is already bound to %r' % (clone_id, bound_dest))
+            if state == _CLONE_PUBLISHED:
+                return stored_copied, True
+
+            if bound_dest is None:
+                if os.path.lexists(dest):
+                    raise CloneConflict('destination already exists: %s' % dest)
+                parent = os.path.dirname(dest)
+                if not os.path.isdir(parent):
+                    raise ValueError(
+                        'destination parent directory does not exist: %s' % parent)
+                basename = os.path.basename(dest.rstrip(os.sep)) or 'clone'
+                staging_path = os.path.join(
+                    parent, '.%s.rfclone-%d' % (basename, uid))
+                try:
+                    os.mkdir(staging_path)
+                except FileExistsError:
+                    if not os.path.isdir(staging_path):
+                        raise CloneConflict(
+                            'staging path exists and is not a directory: %s'
+                            % staging_path) from None
+                self._prepare_clone_target_volumes(db, uid, staging_path)
+                db.execute(
+                    'UPDATE rf_clones SET destination=?, staging_path=? '
+                    'WHERE uid=?', (dest, staging_path, uid))
+            else:
+                if not os.path.isdir(staging_path):
+                    # A prior attempt may have renamed the staging tree into
+                    # place but died before the bookkeeping transaction commit.
+                    if os.path.exists(os.path.join(dest, 'feed.db')):
+                        return self._finish_clone_publication(db, uid, dest)
+                    raise OSError(
+                        'clone staging directory is missing: %s' % staging_path)
+                self._prepare_clone_target_volumes(db, uid, staging_path)
+
+            # Same crash window after the atomic rename.
+            if os.path.exists(os.path.join(dest, 'feed.db')):
+                return self._finish_clone_publication(db, uid, dest)
+
+            confirmed = {item[0] for item in db.execute(
+                'SELECT lo_num FROM rf_clone_body_progress WHERE clone_uid=?',
+                (uid,)).fetchall()}
+            bodies = [item[0] for item in db.execute(
+                'SELECT DISTINCT lo_num FROM rf_clone_snap_extents '
+                'WHERE clone_uid=? ORDER BY lo_num', (uid,)).fetchall()]
+            pending = [number for number in bodies if number not in confirmed][:limit]
+
+            target_paths = self._prepare_clone_target_volumes(
+                db, uid, staging_path)
+            handles = self._open_clone_target_handles(target_paths)
+            try:
+                for number in pending:
+                    payload = self._clone_body_bytes(db, uid, number)
+                    self._write_clone_body(
+                        handles, db, uid, number, payload)
+                    db.execute(
+                        'INSERT OR IGNORE INTO rf_clone_body_progress'
+                        '(clone_uid, lo_num, digest) VALUES(?,?,?)',
+                        (uid, number, hashlib.sha256(payload).digest()))
+            finally:
+                for handle in handles.values():
+                    handle.close()
+
+            copied = db.execute(
+                'SELECT COUNT(*) FROM rf_clone_body_progress '
+                'WHERE clone_uid=?', (uid,)).fetchone()[0]
+            if copied < total:
+                return copied, False
+
+            # All snapshot bodies are durable in the staging volumes; assemble
+            # the independent SQLite catalog and publish with one atomic rename
+            # so the bound destination never appears as a partial clone.
+            self._build_clone_database(db, uid, staging_path, dest)
+            self._fsync_directory(staging_path)
+            try:
+                os.rename(staging_path, dest)
+            except FileExistsError:
+                if not os.path.exists(os.path.join(dest, 'feed.db')):
+                    raise CloneConflict(
+                        'destination appeared while publishing: %s' % dest)
+            self._fsync_directory(os.path.dirname(dest))
+            return self._finish_clone_publication(db, uid, dest)
 
     def _write_volume_bytes(self, db, volume, payload, number):
         """Append one payload to a volume, reusing holes when the tail is full."""
@@ -739,6 +1336,10 @@ class RangeFeed:
             raise VolumeUnavailable('this database has no volumes')
         _check_identity(volume)
         with self._tx() as db:
+            if self._clone_pending_uids(db):
+                raise CloneBusy(
+                    'a clone cross-section is still unfinished; volume '
+                    'retirement resumes once the clone is published')
             target = db.execute(
                 'SELECT state, capacity FROM rf_volumes WHERE name=?',
                 (volume,)).fetchone()

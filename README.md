@@ -46,6 +46,29 @@ while True:
         break                             # only now may the old file be removed
 ```
 
+## Online clones for a two-volume library
+
+A two-volume library can be cloned into an independent, runnable directory for a drill library or a re-run of batches that were unfinished at a chosen cross-section. The cross-section is a durable metadata pin (high-water mark, grants including unfinished ones, facts, cleanup line and the identities/state of every view); the source keeps issuing numbers, settling bodies, pruning, opening/closing views and reusing volume space while the clone is being prepared. New numbers the drill produces stay inside the clone.
+
+- `begin_clone(clone_id)` pins the point and returns `{'reserved', 'ready', 'pruned'}`. `clone_id` obeys the same identity rules as `grant_id` (nonempty string, at most 64 UTF-8 bytes). Replaying the same identity returns the original point — even after the clone is published. A library accepts at most 8 clone identities and has at most one unfinished clone at a time; beginning a different identity while one is pending raises `CloneBusy`. A new clone requires both bound volumes to be `active`; otherwise it raises `VolumeUnavailable` (the legacy SQLite-payload mode is unsupported and keeps working unchanged). The call only writes snapshot metadata in SQLite: it reads, copies or pre-allocates no body bytes and never touches the target disk, so immediately after it returns there are no `<feed.db>.clone-*` files.
+- `clone_step(clone_id, destination, *, limit=64)` continues the copy. `destination` must be an absolute path whose parent directory exists; on first binding the directory itself must not exist. The identity is bound to that path forever: calling with another path, or first binding to a path that already exists, raises `CloneConflict`; an unknown identity raises `UnknownClone`; a bad `limit` (not an int in 1..64) or malformed path raises `ValueError`. Each call confirms at most `limit` cross-section **complete body records** and returns `(copied, published)` with `copied` cumulative. Progress is persisted in the source SQLite file, so the copy process may exit and a different process may call again with the same `destination`.
+- Bodies are reproduced at their exact cross-section offsets in two fixed-length target volumes that keep the source volume names and capacities. If source cleanup or space reuse displaces a cross-section body before it is copied, its exact bytes are first spilled to `<source-db-path>.clone-c<uid>-n<number>.body`; the total logical length of these side files never exceeds the sum of the two source volume capacities (and is 0 at `begin_clone` return). They are deleted when the clone publishes. Clone bytes never enter SQLite and never appear in `status()`/`storage_status()` quotas or extents/reservations. While a clone is unfinished, `begin_retire` raises `CloneBusy`; once published the normal retirement rules apply again.
+- The destination tree is built in a hidden staging directory on the target disk and atomically renamed into `destination` only after `destination/feed.db` and both volumes are durable, so the bound directory never appears as a partial clone. When `published` is true the clone opens with the same `ceiling` and `byte_limit` persisted in its catalog (omitting those arguments on reopen inherits them; passing a different value still raises `ValueError`) and needs no `volumes=` argument, no source database and no original volumes:
+
+```python
+snap = source.begin_clone('drill')          # target disk may be absent; process may exit
+# ...later, in another process, after the target disk is provided...
+copied, published = source.clone_step('drill', '/mnt/disk/drill', limit=1)
+assert (copied, published) == (1, False)    # one body confirmed; resume in a new process
+copied, published = source.clone_step('drill', '/mnt/disk/drill', limit=64)
+assert published                            # /mnt/disk/drill/feed.db is now a complete library
+clone = RangeFeed('/mnt/disk/drill/feed.db', byte_limit=8192)
+clone.grant('g', 4)                         # replay of the cross-section grant -> (1, 4)
+clone.grant('drill-next', 1)                # first new grant starts at snap['reserved'] + 1
+```
+
+The complete runnable walkthrough — late target provisioning, a `limit=1` step in one process, resume and publication in later processes, source taken offline, and completing the unfinished grant inside the clone — is [`example_clone.py`](example_clone.py); the process-spanning acceptance is `test_clone.py`.
+
 ## archiveproof: sealed archives for an offline source
 
 `archiveproof` lets a source freeze one export while its database is briefly online, then hands the bytes to untrusted intermediaries that never share its key. Every archived entry (a `data` point or a merged `unused`/`untracked` run) is a leaf of a SHA-256 Merkle tree. The small `anchor` (at most 256 bytes) carries the tree root inside a keyed HMAC and travels through a trusted channel; the self-contained, keyless `archive` and every `fragment` travel through the relay. A fragment proves its own completeness and authenticity against the anchor, so recovery never contacts the source and never downloads bytes outside the request.
@@ -125,6 +148,7 @@ python3 -m venv .venv
 .venv/bin/python -B demo.py
 .venv/bin/python -B example_export.py
 .venv/bin/python -B example_volumes.py
+.venv/bin/python -B example_clone.py
 .venv/bin/python -B example_archiveproof.py
 ```
 
