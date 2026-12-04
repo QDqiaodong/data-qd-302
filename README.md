@@ -15,6 +15,37 @@ Each namespace has a fixed positive ceiling. Reserved ranges are monotonic, with
 - `open_view(view_id, start, stop)` freezes an export window and returns its `end = min(stop, ready)`. At most four active views exist. Paging with `page(view_id, after, limit)` returns `(next_after, entries)` where each entry is `(kind, lo, hi, payload)`; pages cover `(after, next_after]` without gaps or duplicates and may be reread from any saved checkpoint. A view's classifications and payloads never change afterwards.
 - `prune(through)` advances the cleanup line inside `ready`, immediately freeing receive quota. Payloads still needed by active views are snapshotted per view (a view keeps exactly the payloads it covers) and released when the view closes via `close_view`. Starting a new view below the line raises `HistoryPruned`; starting above `ready` raises `NotReady`.
 
+## Removable data volumes
+
+A RangeFeed may instead keep payload bytes on two pre-sized, independent files ("volumes") instead of inside SQLite. Enable this only when the database is first initialised by passing `volumes={name: path, ...}` with exactly two names (same naming rules as `grant_id`) pointing at files the caller already truncated to 4096–1048576 bytes. The binding is persisted in SQLite, so later opens may omit `volumes`; supplying it again must match the stored binding. A database created in the legacy SQLite-payload mode can never be converted, and an explicit volume operation on it raises `VolumeUnavailable`. The volume files are exclusively locked while in use.
+
+- Payloads are stored as raw bytes and may be fragmented across several offsets on one volume, but each retained number keeps exactly one logical copy. Bytes below the prune line occupy space only while a frozen view still covers that number; once the last covering view closes (or the line advances past it with no view), the offsets are reusable immediately. In this mode `status()['stored_payload_bytes']` is the count of unique retained raw bytes, and `page()`/`archiveproof.seal()` keep reading the same bytes and classifications through the public API.
+- `settle(..., volume=name)` pins the batch's new payloads to one producer-chosen volume; without it, the store chooses, by sorted volume name, an active volume whose free space holds the whole batch. While a volume's never-written tail fits the whole batch, payloads append contiguously in ascending number order; afterwards freed holes are reused. Unknown, draining or retired volumes raise `VolumeUnavailable`; insufficient writable space (or no fitting active volume) raises `VolumeCapacityExceeded` and neither the payloads nor any unused facts in the same batch take effect. Retrying already-committed payloads, or submitting unused-only facts, needs no volume room and works even against a retired volume. Both new exceptions are importable from `rangefeed` (`VolumeCapacityExceeded` is also a `CapacityExceeded`).
+- `storage_status()` returns, keyed by volume name, `state` (`active`/`draining`/`retired`), `capacity`, `used` (retained payload bytes the volume holds), `reserved` (bytes pinned for incoming migration) and `writable` (`capacity - used - reserved` on an active volume, otherwise zero).
+- Retirement moves every still-retained payload off one volume onto the other. `begin_retire(name)` requires the peer to be active and to have enough free space, marks the target `draining` (durably blocking new payloads there), and pins reservations on the peer for every payload still to move; reservations release automatically as prunes and view closures make payloads unnecessary. `retire_step(name, *, limit=64, before_publish=None)` moves up to `limit` whole payloads per call and returns `(moved_bytes, detachable)`. It returns `(0, True)` and flips the volume to `retired` once nothing retained depends on it. The optional `before_publish` callback runs after each moved payload's full replica is flushed on the peer but before that copy becomes the committed read location, so it may terminate the process; on reopen the source payloads and all committed facts remain readable, the single reservation is intact, and calling `retire_step` again completes the drain. Only after `detachable` is true may the volume file be removed; reopening afterwards keeps every frozen view readable from the surviving volume. No payload-scratch file is needed.
+
+### Minimal volume example
+
+The complete runnable version is in [`example_volumes.py`](example_volumes.py); its core shows how a producer reacts to volume pressure and when an operator may unplug a volume:
+
+```python
+from rangefeed import RangeFeed, VolumeCapacityExceeded, VolumeUnavailable
+
+feed = RangeFeed('feed.db', volumes={'steady': 'steady.bin', 'old': 'old.bin'})
+try:
+    feed.settle('g', records=[(1, payload)], unused=[], volume='steady')
+except VolumeUnavailable:
+    feed.settle('g', records=[(1, payload)], unused=[])        # reroute
+except VolumeCapacityExceeded:
+    feed.settle('g', records=[(1, payload)], unused=[])        # failed batch stored nothing
+
+feed.begin_retire('old')                  # peer space is reserved, new writes blocked
+while True:
+    moved, detachable = feed.retire_step('old')
+    if detachable:
+        break                             # only now may the old file be removed
+```
+
 ## archiveproof: sealed archives for an offline source
 
 `archiveproof` lets a source freeze one export while its database is briefly online, then hands the bytes to untrusted intermediaries that never share its key. Every archived entry (a `data` point or a merged `unused`/`untracked` run) is a leaf of a SHA-256 Merkle tree. The small `anchor` (at most 256 bytes) carries the tree root inside a keyed HMAC and travels through a trusted channel; the self-contained, keyless `archive` and every `fragment` travel through the relay. A fragment proves its own completeness and authenticity against the anchor, so recovery never contacts the source and never downloads bytes outside the request.
@@ -93,6 +124,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest discover -v
 .venv/bin/python -B demo.py
 .venv/bin/python -B example_export.py
+.venv/bin/python -B example_volumes.py
 .venv/bin/python -B example_archiveproof.py
 ```
 
