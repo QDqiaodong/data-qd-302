@@ -19,7 +19,7 @@ import sqlite3
 from bisect import bisect_right
 from contextlib import contextmanager
 
-from rangefeed import MAX_ID, UnknownView
+from rangefeed import MAX_ID, PayloadUnavailable, UnknownView
 
 __all__ = [
     'seal', 'cut', 'Restore',
@@ -184,7 +184,12 @@ def _enumerate_view(feed, view_id, start, end):
     seen = []
     after = start
     while after < end:
-        pos, page = feed.page(view_id, after, 64)
+        try:
+            pos, page = feed.page(view_id, after, 64)
+        except PayloadUnavailable:
+            # A missing body is surfaced as-is so the caller never receives a
+            # partial seal; its ``number`` says where the range is blocked.
+            raise
         if pos <= after:  # the frozen view ends before the requested boundary
             raise SealIncomplete(
                 'view ends at %d, seal range reaches %d' % (pos, end))

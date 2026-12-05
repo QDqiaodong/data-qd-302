@@ -32,12 +32,13 @@ __all__ = [
     'GrantConflict', 'UnknownGrant', 'FactConflict', 'CapacityExceeded',
     'HistoryPruned', 'NotReady', 'ViewConflict', 'ViewLimit', 'UnknownView',
     'VolumeUnavailable', 'VolumeCapacityExceeded',
+    'PayloadUnavailable', 'RepairNotNeeded',
     'CloneBusy', 'CloneConflict', 'UnknownClone',
     'IngestUnavailable', 'IngestConflict', 'IngestClosed',
     'IngestIncomplete', 'IngestDigestMismatch', 'UnknownIngest',
 ]
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _DATA = 1
 _UNUSED = 2
 
@@ -45,13 +46,21 @@ _UNUSED = 2
 _STORE_SQLITE = 0
 _STORE_VOLUME = 1
 
+# Persisted volume states.  On top of these, the live state of a registered
+# damaged volume is reported as ``missing`` (no replacement bound) or
+# ``rebuilding`` (bound, but bodies are still owed) without ever changing the
+# persisted row away from ``active``.
 _VOLUME_ACTIVE = 1
 _VOLUME_DRAINING = 2
 _VOLUME_RETIRED = 3
+_VOLUME_MISSING = 4
+_VOLUME_REBUILDING = 5
 _VOLUME_STATE_NAME = {
     _VOLUME_ACTIVE: 'active',
     _VOLUME_DRAINING: 'draining',
     _VOLUME_RETIRED: 'retired',
+    _VOLUME_MISSING: 'missing',
+    _VOLUME_REBUILDING: 'rebuilding',
 }
 _VOLUME_NAME_STATE = {value: key for key, value in _VOLUME_STATE_NAME.items()}
 
@@ -125,6 +134,21 @@ class VolumeCapacityExceeded(CapacityExceeded):
     """The selected volume cannot hold a batch, or migration does not fit."""
 
 
+class PayloadUnavailable(RangefeedError):
+    """A committed ``data`` body needed here lived on a lost volume.
+
+    The ``number`` attribute is the smallest missing number the caller ran into.
+    """
+
+    def __init__(self, message, number=None):
+        super().__init__(message)
+        self.number = number
+
+
+class RepairNotNeeded(RangefeedError):
+    """The number is not (or no longer) owed a replacement body."""
+
+
 class CloneBusy(RangefeedError):
     """A clone cross-section is still unfinished, or the clone slot is full."""
 
@@ -187,6 +211,10 @@ class _VolumeHandleRegistry:
 
     def open(self, path, capacity):
         with self._lock:
+            for held_path in self._handles:
+                if held_path != path and self._same_file(held_path, path):
+                    raise VolumeUnavailable(
+                        'volume file is already bound under another path')
             entry = self._handles.get(path)
             if entry is not None:
                 handle, refs = entry
@@ -226,6 +254,16 @@ class _VolumeHandleRegistry:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         handle.close()
 
+    @staticmethod
+    def _same_file(path_a, path_b):
+        if path_a == path_b:
+            return True
+        try:
+            same = os.path.samestat(os.stat(path_a), os.stat(path_b))
+        except OSError:
+            return False
+        return same
+
 
 _VOLUME_HANDLES = _VolumeHandleRegistry()
 
@@ -256,7 +294,7 @@ def _validate_volumes_arg(volumes):
 
 class RangeFeed:
     def __init__(self, path, *, ceiling=_AUTO_SETTING, byte_limit=_AUTO_SETTING,
-                 volumes=None):
+                 volumes=None, missing_volume=None):
         ceiling_auto = ceiling is _AUTO_SETTING
         byte_limit_auto = byte_limit is _AUTO_SETTING
         if not ceiling_auto and (not _is_int(ceiling) or not 1 <= ceiling <= MAX_ID):
@@ -264,12 +302,15 @@ class RangeFeed:
         if (not byte_limit_auto
                 and (not _is_int(byte_limit) or not 1 <= byte_limit <= 262144)):
             raise ValueError('invalid byte_limit')
+        if missing_volume is not None:
+            _check_identity(missing_volume)
         # Values used when initialising a brand-new database and the caller
         # did not name the setting.
         init_ceiling = MAX_ID if ceiling_auto else ceiling
         init_byte_limit = 262144 if byte_limit_auto else byte_limit
         self.path = path
         self._volume_files = {}
+        self._missing_volume = None
         with self._tx() as db:
             db.execute('CREATE TABLE IF NOT EXISTS sequence (id INTEGER PRIMARY KEY CHECK(id=1), '
                        'ceiling INTEGER NOT NULL, last_reserved INTEGER NOT NULL)')
@@ -286,6 +327,10 @@ class RangeFeed:
             tables = {name for (name,) in db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
             if 'rf_meta' not in tables:
+                if missing_volume is not None:
+                    raise ValueError(
+                        'missing_volume can only be registered on an existing '
+                        'two-volume database')
                 prepared = _validate_volumes_arg(volumes) if volumes is not None else None
                 if prepared is None:
                     self._store_mode = _STORE_SQLITE
@@ -293,10 +338,14 @@ class RangeFeed:
                 else:
                     self._store_mode = _STORE_VOLUME
                     self._create_volume(db, init_byte_limit, prepared)
-                    self._bind_volumes(db, None)
+                    self._bind_volumes(db, None, None)
                 return
             meta = self._meta(db)
-            if meta.get('version') != _SCHEMA_VERSION:
+            version = meta.get('version')
+            if version == 1:
+                RangeFeed._upgrade_schema(db)
+                meta = self._meta(db)
+            elif version != _SCHEMA_VERSION:
                 raise ValueError('unsupported rangefeed schema version')
             if byte_limit_auto:
                 byte_limit = meta['byte_limit']
@@ -304,8 +353,8 @@ class RangeFeed:
                 raise ValueError('byte_limit differs from existing database')
             self._store_mode = meta.get('storage', _STORE_SQLITE)
             if self._store_mode == _STORE_VOLUME:
-                self._bind_volumes(db, volumes)
-            elif volumes is not None:
+                self._bind_volumes(db, volumes, missing_volume)
+            elif volumes is not None or missing_volume is not None:
                 # An existing SQLite-payload database can never be converted.
                 raise ValueError(
                     'database already stores payloads in SQLite; volume mode '
@@ -380,7 +429,56 @@ class RangeFeed:
             'CREATE TABLE rf_reservations (volume TEXT NOT NULL, lo_num INTEGER NOT NULL, '
             'off INTEGER NOT NULL, length INTEGER NOT NULL, '
             'PRIMARY KEY(volume, lo_num, off)) WITHOUT ROWID')
+        RangeFeed._create_recovery_tables(db)
         RangeFeed._create_ingest_tables(db)
+
+    @staticmethod
+    def _create_recovery_tables(db):
+        """Durable records of a registered lost volume and its replacements.
+
+        ``rf_losses`` keeps the registered volume name, its original capacity
+        and (once bound) the replacement file path.  ``rf_repairs`` lists one
+        row per number still owed a body; extents/reservations keep residing
+        in the normal tables, so quota, views and status all derive from the
+        ordinary metadata.
+        """
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS rf_losses (volume TEXT PRIMARY KEY, '
+            'capacity INTEGER NOT NULL, replacement_path TEXT)')
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS rf_repairs (lo_num INTEGER PRIMARY KEY, '
+            'length INTEGER NOT NULL, digest BLOB NOT NULL)')
+        RangeFeed._create_repair_marker_table(db)
+
+    @staticmethod
+    def _recovery_tables_present(db):
+        return db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rf_losses'"
+        ).fetchone() is not None
+
+    @staticmethod
+    def _upgrade_schema(db):
+        """Idempotently add the recovery tables to a schema-v1 volume library."""
+        version = dict(db.execute('SELECT key, value FROM rf_meta')).get('version')
+        if version == 1:
+            # Add every v2 table before publishing the marker, all inside this
+            # OPEN transaction.
+            RangeFeed._create_recovery_tables(db)
+            RangeFeed._create_repair_marker_table(db)
+            db.execute("UPDATE rf_meta SET value=? WHERE key='version'",
+                       (_SCHEMA_VERSION,))
+
+    @staticmethod
+    def _create_repair_marker_table(db):
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS rf_repaired (lo_num INTEGER PRIMARY KEY, '
+            'length INTEGER NOT NULL, digest BLOB NOT NULL)')
+
+    @classmethod
+    def _ensure_recovery_tables(cls, db):
+        if not cls._recovery_tables_present(db):
+            cls._create_recovery_tables(db)
+        cls._create_repair_marker_table(db)
 
     @staticmethod
     def _create_ingest_tables(db):
@@ -469,7 +567,7 @@ class RangeFeed:
         return ready
 
     # ------------------------------------------------------------- volume I/O
-    def _bind_volumes(self, db, volumes):
+    def _bind_volumes(self, db, volumes, missing_volume=None):
         rows = db.execute(
             'SELECT name, path, capacity, state FROM rf_volumes ORDER BY name').fetchall()
         if len(rows) != 2:
@@ -480,14 +578,58 @@ class RangeFeed:
             given = {name: apath for name, (apath, _size) in prepared.items()}
             if given != binding:
                 raise ValueError('volumes argument must match the stored binding')
-        self._volumes = {name: {'path': vpath, 'capacity': cap, 'state': state}
-                         for name, vpath, cap, state in rows}
+
+        loss = None
+        if self._recovery_tables_present(db):
+            loss_row = db.execute(
+                'SELECT volume, capacity, replacement_path FROM rf_losses '
+                'ORDER BY volume LIMIT 1').fetchone()
+            if loss_row is not None:
+                loss = loss_row
+        if missing_volume is not None:
+            if loss is None:
+                # First registration: validate the library state, record the
+                # loss and open the surviving volume, all before the caller
+                # ever sees a usable instance.
+                self._register_loss(db, missing_volume, rows, volumes)
+                loss = db.execute(
+                    'SELECT volume, capacity, replacement_path FROM rf_losses '
+                    'WHERE volume=?', (missing_volume,)).fetchone()
+            elif loss[0] != missing_volume:
+                raise VolumeUnavailable(
+                    'volume %r is the registered loss; retry with %r'
+                    % (loss[0], loss[0]))
+
+        self._volumes = {}
+        loss_name = None
         for name, vpath, cap, state in rows:
+            replacement_path = None
+            if loss is not None and name == loss[0]:
+                loss_name = name
+                replacement_path = loss[2]
+                if replacement_path is None:
+                    # Once a loss is registered, a reappearing old path is
+                    # ignored: the volume stays missing until a replacement is
+                    # explicitly attached.
+                    vpath = None
+                elif not os.path.exists(replacement_path):
+                    raise VolumeUnavailable(
+                        'replacement file for volume %r has disappeared' % name)
+                else:
+                    vpath = replacement_path
             if state == _VOLUME_RETIRED:
                 # A retired volume may already have been physically removed;
                 # nothing retained can still reference its bytes.
-                if not os.path.exists(vpath):
+                if vpath is None or not os.path.exists(vpath):
+                    self._volumes[name] = {'path': vpath, 'capacity': cap,
+                                           'state': state,
+                                           'replacement': replacement_path}
                     continue
+            if vpath is None:
+                self._volumes[name] = {'path': None, 'capacity': cap,
+                                       'state': state,
+                                       'replacement': replacement_path}
+                continue
             try:
                 handle = _VOLUME_HANDLES.open(vpath, cap)
             except VolumeUnavailable:
@@ -496,8 +638,156 @@ class RangeFeed:
                 raise VolumeUnavailable(
                     'volume %r cannot be opened: %s' % (name, error)) from None
             self._volume_files[name] = handle
+            self._volumes[name] = {'path': vpath, 'capacity': cap,
+                                   'state': state,
+                                   'replacement': replacement_path}
+        self._missing_volume = loss_name
+
+    def _register_loss(self, db, name, rows, volumes):
+        """Persist one lost volume after validating the whole library state."""
+        if self._store_mode != _STORE_VOLUME or volumes is not None:
+            raise ValueError('missing_volume requires the stored volume binding')
+        target = [row for row in rows if row[0] == name]
+        if not target:
+            raise VolumeUnavailable('unknown volume %r' % name)
+        _tname, tpath, capacity, state = target[0]
+        if state != _VOLUME_ACTIVE:
+            raise VolumeUnavailable(
+                'volume %r is not active and cannot be registered lost' % name)
+        # The fault happens only while nothing in flight depends on the
+        # volumes, so no clone or ingest may be pending.
+        if self._clone_pending_uids(db):
+            raise VolumeUnavailable(
+                'a clone cross-section is unfinished')
+        if self._active_ingest_count(db):
+            raise VolumeUnavailable('an ingest is still receiving')
+        if os.path.exists(tpath):
+            raise VolumeUnavailable(
+                'volume %r still exists at its original path' % name)
+        peer = [row for row in rows if row[0] != name][0]
+        _pname, ppath, pcap, pstate = peer
+        if pstate == _VOLUME_RETIRED:
+            raise VolumeUnavailable('the surviving volume is retired')
+        try:
+            handle = _VOLUME_HANDLES.open(ppath, pcap)
+        except OSError as error:
+            raise VolumeUnavailable(
+                'the surviving volume cannot be opened: %s' % error) from None
+        except VolumeUnavailable:
+            raise VolumeUnavailable(
+                'the surviving volume is unavailable') from None
+        _VOLUME_HANDLES.close(ppath)
+
+        # Owed bodies: every committed data body whose extents vanish with the
+        # lost volume and that someone still needs (past the cleanup line or
+        # referenced by a live view).  Rows below the line with no view are
+        # already released by _release_dead and are silently forgotten.  The
+        # obligation is the whole committed body length, even if a body had
+        # been fragmented across several extents.
+        retained = self._retained_clause()
+        owed = []
+        for lo, digest in db.execute(
+                'SELECT f.lo, f.digest FROM rf_facts AS f WHERE f.kind=? AND '
+                'EXISTS (SELECT 1 FROM rf_extents AS e WHERE e.lo_num=f.lo '
+                'AND e.volume=?) AND ' + retained + ' ORDER BY f.lo',
+                (_DATA, name)).fetchall():
+            if digest is None:  # pragma: no cover - committed bodies carry one
+                raise VolumeUnavailable(
+                    'number %d has no digest to repair against' % lo)
+            length = db.execute(
+                'SELECT COALESCE(SUM(length), 0) FROM rf_extents '
+                'WHERE lo_num=?', (lo,)).fetchone()[0]
+            owed.append((lo, length, digest))
+        db.execute('DELETE FROM rf_reservations WHERE volume=?', (name,))
+        # Drop every extent of an owed body, including fragments that had spilled
+        # onto the surviving volume, so only the replacement serves it.
+        for lo, _length, _digest in owed:
+            db.execute('DELETE FROM rf_extents WHERE lo_num=?', (lo,))
+            db.execute('INSERT OR REPLACE INTO rf_repairs VALUES(?,?,?)',
+                       (lo, _length, _digest))
+        # Reserve one body-sized hole per owed number so production can never
+        # steal the space a replacement will need.  A tight packing keeps the
+        # original capacity and reserves at most that many bytes.
+        capacity_limit = capacity
+        placements = []
+        cursor = 0
+        for lo, length, _digest in owed:
+            if cursor + length > capacity_limit:
+                raise VolumeUnavailable(
+                    'the lost volume has no room to reserve its repair bodies')
+            placements.append((lo, cursor, length))
+            cursor += length
+        for lo, off, length in placements:
+            db.execute('INSERT INTO rf_reservations VALUES(?,?,?,?)',
+                       (name, lo, off, length))
+        # Reporting-only columns keep the original file size; the live state
+        # shown to callers is derived from rf_losses instead.
+        db.execute('UPDATE rf_volumes SET tail=?, state=? WHERE name=?',
+                   (cursor, _VOLUME_ACTIVE, name))
+        db.execute('INSERT INTO rf_losses VALUES(?,?,NULL)',
+                   (name, capacity))
+        return True
+
+    def _live_volume_state(self, db, name, persisted_state):
+        """Translate the persisted state into the caller-visible state."""
+        if persisted_state != _VOLUME_ACTIVE:
+            return persisted_state
+        if self._missing_volume != name:
+            return _VOLUME_ACTIVE
+        loss = db.execute(
+            'SELECT replacement_path FROM rf_losses WHERE volume=?',
+            (name,)).fetchone()
+        if loss is None or loss[0] is None:
+            return _VOLUME_MISSING
+        if db.execute('SELECT 1 FROM rf_repairs LIMIT 1').fetchone() is not None:
+            return _VOLUME_REBUILDING
+        return _VOLUME_ACTIVE
+
+    def _recovery_blocks(self, db):
+        """True while a loss still forbids starting clone/ingest/retirement."""
+        if not self._recovery_tables_present(db):
+            return False
+        if self._pending_repair_numbers(db):
+            return True
+        if (self._missing_volume is not None
+                and self._replacement_bound(db, self._missing_volume) is None):
+            return True
+        return False
+
+    def _replacement_bound(self, db, name):
+        """Return the bound replacement path for a loss, or None."""
+        if not self._recovery_tables_present(db):
+            return None
+        row = db.execute(
+            'SELECT replacement_path FROM rf_losses WHERE volume=?',
+            (name,)).fetchone()
+        return None if row is None else row[0]
+
+    @staticmethod
+    def _pending_repair_numbers(db):
+        if not RangeFeed._recovery_tables_present(db):
+            return []
+        return [row[0] for row in db.execute(
+            'SELECT lo_num FROM rf_repairs ORDER BY lo_num').fetchall()]
+
+    def _pending_repair_bytes(self, db):
+        """Receive quota held by owed bodies that are not below the cleanup line."""
+        if not RangeFeed._recovery_tables_present(db):
+            return 0
+        pruned = self._meta(db)['pruned']
+        return db.execute(
+            'SELECT COALESCE(SUM(length), 0) FROM rf_repairs WHERE lo_num>?',
+            (pruned,)).fetchone()[0]
 
     def _volume_file(self, name):
+        info = self._volumes.get(name)
+        if info is not None and info.get('replacement') is not None:
+            # A bound replacement is the live location for that volume name.
+            try:
+                return self._volume_files[name]
+            except KeyError:
+                raise VolumeUnavailable(
+                    'volume %r replacement is detached' % name) from None
         try:
             return self._volume_files[name]
         except KeyError:
@@ -566,15 +856,57 @@ class RangeFeed:
             (_DATA,))
         # A reservation whose payload already reached the peer volume is done;
         # its draining-source extent was deleted when the move committed.
-        db.execute(
-            'DELETE FROM rf_reservations WHERE lo_num NOT IN ('
-            'SELECT e.lo_num FROM rf_extents AS e '
-            'JOIN rf_volumes AS v ON v.name=e.volume AND v.state=?)',
-            (_VOLUME_DRAINING,))
+        # Reservations belonging to a registered lost volume are retained:
+        # they pin the space owed bodies need.
+        sql = ('DELETE FROM rf_reservations WHERE lo_num NOT IN ('
+               'SELECT e.lo_num FROM rf_extents AS e '
+               'JOIN rf_volumes AS v ON v.name=e.volume AND v.state=?)')
+        if self._recovery_tables_present(db):
+            sql += ' AND volume NOT IN (SELECT volume FROM rf_losses)'
+        db.execute(sql, (_VOLUME_DRAINING,))
+        # A registered lost volume keeps a reservation and a repair row for
+        # every body it still owes, even below the cleanup line, so production
+        # can never claim the space needed to restore it.
+        if self._recovery_tables_present(db):
+            lost = [row[0] for row in db.execute(
+                'SELECT volume FROM rf_losses').fetchall()]
+            for name in lost:
+                retained = self._retained_clause()
+                owed = {row[0] for row in db.execute(
+                    'SELECT f.lo FROM rf_facts AS f WHERE f.kind=? AND '
+                    'EXISTS (SELECT 1 FROM rf_repairs AS r WHERE r.lo_num=f.lo) '
+                    'AND ' + retained, (_DATA,)).fetchall()}
+                unreleased = {row[0] for row in db.execute(
+                    'SELECT DISTINCT lo_num FROM rf_reservations WHERE volume=?',
+                    (name,)).fetchall()}
+                for number in unreleased - owed:
+                    db.execute(
+                        'DELETE FROM rf_reservations WHERE volume=? AND lo_num=?',
+                        (name, number))
+            # A body kept only for a view that has now closed is no longer owed.
+            retained = self._retained_clause()
+            still_owed = {row[0] for row in db.execute(
+                'SELECT f.lo FROM rf_facts AS f JOIN rf_repairs AS r '
+                'ON r.lo_num=f.lo WHERE f.kind=? AND ' + retained,
+                (_DATA,)).fetchall()}
+            for row in db.execute('SELECT lo_num FROM rf_repairs').fetchall():
+                if row[0] not in still_owed:
+                    db.execute('DELETE FROM rf_repairs WHERE lo_num=?', (row[0],))
+            # Any reservation on a *lost* volume with no remaining owed body
+            # and no committed extent there is stale (e.g. closed views, or a
+            # body written but not yet published by a crashed repair).
+            db.execute(
+                'DELETE FROM rf_reservations WHERE volume IN ('
+                'SELECT volume FROM rf_losses) '
+                'AND lo_num NOT IN (SELECT lo_num FROM rf_repairs) '
+                'AND NOT EXISTS (SELECT 1 FROM rf_extents AS e '
+                'WHERE e.volume=rf_reservations.volume '
+                'AND e.lo_num=rf_reservations.lo_num)')
 
     # ------------------------------------------------------------- online clone
     @staticmethod
     def _ensure_clone_tables(db):
+        RangeFeed._upgrade_schema(db)
         # Individual statements keep the caller's BEGIN IMMEDIATE transaction
         # alive (executescript would commit it implicitly).
         for statement in (
@@ -804,9 +1136,11 @@ class RangeFeed:
                 'SELECT name, path, capacity, tail, state FROM rf_volumes '
                 'ORDER BY name').fetchall()
             if (len(volume_rows) != 2
-                    or any(row[4] != _VOLUME_ACTIVE for row in volume_rows)):
+                    or any(row[4] != _VOLUME_ACTIVE for row in volume_rows)
+                    or self._recovery_blocks(db)):
                 raise VolumeUnavailable(
-                    'begin_clone requires both bound volumes to be active')
+                    'begin_clone requires both bound volumes to be active '
+                    'with no pending repairs or unbound loss')
 
             ceiling, reserved = db.execute(
                 'SELECT ceiling, last_reserved FROM sequence WHERE id=1'
@@ -1220,6 +1554,7 @@ class RangeFeed:
 
         with self._tx() as db:
             self._create_ingest_tables(db)
+            self._ensure_recovery_tables(db)
             grant = db.execute(
                 'SELECT lo, hi FROM rf_grants WHERE grant_id=?', (grant_id,)).fetchone()
             if grant is None:
@@ -1264,9 +1599,12 @@ class RangeFeed:
 
             # Phase 2: logical quota (conflicts take priority and were raised
             # above).  Only committed bodies past the cleanup line count;
-            # every active ingest has already reserved its declared length.
+            # every active ingest has already reserved its declared length,
+            # and a body still owed on a lost volume keeps its receive quota
+            # until it is restored.
             quota_used = (self._quota_committed_bytes(db)
-                          + self._active_ingest_bytes(db))
+                          + self._active_ingest_bytes(db)
+                          + self._pending_repair_bytes(db))
             if quota_used + new_data_bytes > self._meta(db)['byte_limit']:
                 raise CapacityExceeded('payload byte limit exceeded')
 
@@ -1303,6 +1641,11 @@ class RangeFeed:
         if requested is not None:
             if requested not in by_name:
                 raise VolumeUnavailable('unknown volume %r' % requested)
+            if requested == self._missing_volume and self._replacement_bound(
+                    db, requested) is None:
+                raise VolumeUnavailable(
+                    'volume %r cannot accept new payloads until a replacement '
+                    'is attached' % requested)
             capacity, tail, state = by_name[requested]
             if state != _VOLUME_ACTIVE:
                 raise VolumeUnavailable('volume %r cannot accept new payloads' % requested)
@@ -1320,6 +1663,12 @@ class RangeFeed:
             chosen = None
             for name, capacity, tail, state in rows:
                 if state != _VOLUME_ACTIVE:
+                    continue
+                if (name == self._missing_volume
+                        and self._replacement_bound(db, name) is None):
+                    # Auto-selection never routes into a volume with no bound
+                    # replacement; a rebuilding volume still has its reserved
+                    # floor checked through the free lists.
                     continue
                 free = self._free_intervals(db, name, capacity)
                 writable = sum(end - start for start, end in free)
@@ -1541,6 +1890,10 @@ class RangeFeed:
                            for _name, state in volume_rows)):
                 raise IngestUnavailable(
                     'both volumes must be active to accept a new ingest')
+            if self._recovery_blocks(db):
+                raise VolumeUnavailable(
+                    'a volume repair is still pending; finish the recoveries '
+                    'before accepting a new ingest')
             if self._clone_pending_uids(db):
                 raise IngestUnavailable(
                     'a clone cross-section is still unfinished')
@@ -1575,9 +1928,10 @@ class RangeFeed:
                             'request overlaps active ingest %r' % other_id)
 
             # 3) Whole-batch receive quota (already-committed post-line bodies
-            #    plus every active ingest declaration).
+            #    plus every active ingest declaration and every owed repair).
             quota_used = (self._quota_committed_bytes(db)
-                          + self._active_ingest_bytes(db))
+                          + self._active_ingest_bytes(db)
+                          + self._pending_repair_bytes(db))
             if quota_used + total_bytes > self._meta(db)['byte_limit']:
                 raise CapacityExceeded('payload byte limit exceeded by ingest')
 
@@ -1588,6 +1942,11 @@ class RangeFeed:
             ).fetchall()
             by_name = {name: (capacity, state)
                        for name, capacity, state in rows}
+            if volume is not None and volume == self._missing_volume:
+                if self._replacement_bound(db, volume) is None:
+                    raise VolumeUnavailable(
+                        'volume %r cannot accept new ingest bodies until a '
+                        'replacement is attached' % volume)
             if volume is not None:
                 if volume not in by_name:
                     raise VolumeUnavailable('unknown volume %r' % volume)
@@ -1610,6 +1969,9 @@ class RangeFeed:
                 chosen = None
                 for name, capacity, state in rows:
                     if state != _VOLUME_ACTIVE:
+                        continue
+                    if (name == self._missing_volume
+                            and self._replacement_bound(db, name) is None):
                         continue
                     free_total = sum(
                         end - start for start, end
@@ -1854,6 +2216,7 @@ class RangeFeed:
             return {}
         with self._tx() as db:
             self._create_ingest_tables(db)
+            self._ensure_recovery_tables(db)
             self._release_dead(db)
             report = {}
             rows = db.execute(
@@ -1868,10 +2231,11 @@ class RangeFeed:
                 # Active ingests have reserved their declared body length on
                 # the chosen volume even though no extents/facts exist yet.
                 reserved_total += self._active_ingest_bytes(db, name)
-                writable = (capacity - used - reserved_total
-                            if state == _VOLUME_ACTIVE else 0)
+                live = self._live_volume_state(db, name, state)
+                active = live in (_VOLUME_ACTIVE, _VOLUME_REBUILDING)
+                writable = (capacity - used - reserved_total) if active else 0
                 report[name] = {
-                    'state': _VOLUME_STATE_NAME[state],
+                    'state': _VOLUME_STATE_NAME[live],
                     'capacity': capacity,
                     'used': used,
                     'reserved': reserved_total,
@@ -1879,12 +2243,199 @@ class RangeFeed:
                 }
             return report
 
+    def pending_repairs(self):
+        """Return the ``(number, length, sha256)`` bodies still owed, ascending."""
+        if self._store_mode != _STORE_VOLUME:
+            return []
+        with self._tx() as db:
+            self._ensure_recovery_tables(db)
+            self._release_dead(db)
+            # _release_dead has already dropped repairs nothing needs any more,
+            # so every remaining row is a body the operator must restore.
+            return db.execute(
+                'SELECT lo_num, length, digest FROM rf_repairs '
+                'ORDER BY lo_num').fetchall()
+
+    def attach_replacement(self, volume, path):
+        """Bind a caller-prepared fixed-length file as ``volume``'s stand-in.
+
+        The file must match the lost volume's original capacity exactly, sit at
+        a different path than the original, and be independent of the healthy
+        volume.  A successful attach opens it for reading and writing; the
+        same binding may be retried after a reopen.
+        """
+        if self._store_mode != _STORE_VOLUME:
+            raise VolumeUnavailable('this database has no volumes')
+        _check_identity(volume)
+        if not isinstance(path, (str, bytes, os.PathLike)):
+            raise ValueError('replacement path must be a filesystem path')
+        apath = os.path.abspath(os.fspath(path))
+        with self._tx() as db:
+            self._ensure_recovery_tables(db)
+            loss = db.execute(
+                'SELECT capacity, replacement_path FROM rf_losses WHERE volume=?',
+                (volume,)).fetchone()
+            if loss is None:
+                raise VolumeUnavailable(
+                    'volume %r has not been registered as lost' % volume)
+            capacity, bound_path = loss
+            if not os.path.exists(apath):
+                raise VolumeUnavailable(
+                    'replacement file is missing: %s' % apath)
+            try:
+                size = os.path.getsize(apath)
+            except OSError:
+                raise VolumeUnavailable(
+                    'replacement file cannot be stat-ed') from None
+            if size != capacity:
+                raise VolumeUnavailable(
+                    'replacement file must be %d bytes (the lost volume capacity), '
+                    'not %d' % (capacity, size))
+            info = self._volumes.get(volume)
+            original_path = db.execute(
+                'SELECT path FROM rf_volumes WHERE name=?', (volume,)).fetchone()[0]
+            if _VOLUME_HANDLES._same_file(original_path, apath):
+                raise VolumeUnavailable(
+                    'replacement path must differ from the original volume path')
+            for name, other in self._volumes.items():
+                if name != volume:
+                    other_path = db.execute(
+                        'SELECT path FROM rf_volumes WHERE name=?',
+                        (name,)).fetchone()[0]
+                    if _VOLUME_HANDLES._same_file(other_path, apath):
+                        raise VolumeUnavailable(
+                            'replacement file must be independent of the '
+                            'healthy volume')
+            if bound_path is not None:
+                if os.path.abspath(bound_path) != apath:
+                    raise VolumeUnavailable(
+                        'volume %r is already bound to a different replacement'
+                        % volume)
+            if volume in self._volume_files:
+                # Already opened by this instance: the binding is unchanged and
+                # ``open`` would otherwise leak an extra reference.
+                handle = self._volume_files[volume]
+            else:
+                try:
+                    handle = _VOLUME_HANDLES.open(apath, capacity)
+                except VolumeUnavailable:
+                    raise
+                except OSError as error:
+                    raise VolumeUnavailable(
+                        'replacement file cannot be opened: %s' % error) from None
+            if bound_path is None:
+                db.execute(
+                    'UPDATE rf_losses SET replacement_path=? WHERE volume=?',
+                    (apath, volume))
+        if volume not in self._volume_files:
+            self._volume_files[volume] = handle
+        if info is not None:
+            info['replacement'] = apath
+            info['path'] = apath
+        return None
+
+    def repair(self, number, payload, *, before_publish=None):
+        """Restore one owed body so its committed ``data`` fact is readable again.
+
+        Returns ``True`` on the first successful delivery and ``False`` for a
+        byte-identical retry.  ``before_publish`` runs after the body is durable
+        on the replacement volume but before its extent is committed, so it may
+        terminate the process; a later retry rewrites the same bytes.
+        """
+        if not _is_int(number) or not 1 <= number <= MAX_ID:
+            raise ValueError('invalid record number')
+        if type(payload) is not bytes or not 1 <= len(payload) <= 4096:
+            raise ValueError('payload must be 1..4096 bytes')
+        if before_publish is not None and not callable(before_publish):
+            raise ValueError('before_publish must be callable or None')
+        if self._store_mode != _STORE_VOLUME:
+            raise RepairNotNeeded(number)
+        digest = hashlib.sha256(payload).digest()
+        with self._tx() as db:
+            self._ensure_recovery_tables(db)
+            if not self._recovery_tables_present(db):
+                raise RepairNotNeeded(number)
+            done = db.execute(
+                'SELECT length, digest FROM rf_repaired WHERE lo_num=?',
+                (number,)).fetchone()
+            if done is not None:
+                if done[1] != digest or done[0] != len(payload):
+                    raise FactConflict(
+                        'number %d was repaired with a different payload' % number)
+                return False
+            owed = db.execute(
+                'SELECT length, digest FROM rf_repairs WHERE lo_num=?',
+                (number,)).fetchone()
+            if owed is None:
+                raise RepairNotNeeded(number)
+            if len(payload) != owed[0] or digest != owed[1]:
+                raise FactConflict(
+                    'number %d body does not match its committed fact' % number)
+
+            volume = None
+            for name in db.execute(
+                    'SELECT volume FROM rf_losses ORDER BY volume').fetchall():
+                if db.execute('SELECT 1 FROM rf_reservations WHERE volume=? AND '
+                              'lo_num=?', (name[0], number)).fetchone() is not None:
+                    volume = name[0]
+                    break
+            if volume is None:  # pragma: no cover - a repair row always reserves
+                raise RepairNotNeeded(number)
+            info = self._volumes.get(volume)
+            if info is None or info.get('replacement') is None:
+                raise VolumeUnavailable(
+                    'no replacement volume is bound yet')
+            if volume not in self._volume_files:
+                try:
+                    handle = _VOLUME_HANDLES.open(
+                        info['path'], info['capacity'])
+                except VolumeUnavailable:
+                    raise VolumeUnavailable(
+                        'the replacement volume cannot be opened') from None
+                self._volume_files[volume] = handle
+            else:
+                handle = self._volume_file(volume)
+
+            placements = db.execute(
+                'SELECT off, length FROM rf_reservations WHERE volume=? AND '
+                'lo_num=? ORDER BY off', (volume, number)).fetchall()
+            if sum(length for _off, length in placements) != len(payload):
+                raise PayloadUnavailable(
+                    'reserved repair space for %d is inconsistent' % number,
+                    number)
+            cursor = 0
+            for off, length in placements:
+                handle.seek(off)
+                handle.write(payload[cursor:cursor + length])
+                cursor += length
+            handle.flush()
+            os.fsync(handle.fileno())
+            if before_publish is not None:
+                before_publish()
+
+            # The body is durable.  Commit: drop the extent of any previous
+            # attempt (same offsets and bytes), turn the reservation into a
+            # real extent, retire the repair row and remember the success.
+            db.execute('DELETE FROM rf_extents WHERE volume=? AND lo_num=?',
+                       (volume, number))
+            for off, length in placements:
+                db.execute('INSERT INTO rf_extents VALUES(?,?,?,?)',
+                           (volume, number, off, length))
+            db.execute('DELETE FROM rf_reservations WHERE volume=? AND lo_num=?',
+                       (volume, number))
+            db.execute('DELETE FROM rf_repairs WHERE lo_num=?', (number,))
+            db.execute('INSERT OR REPLACE INTO rf_repaired VALUES(?,?,?)',
+                       (number, len(payload), digest))
+            self._release_dead(db)
+        return True
+
     def begin_retire(self, volume):
         if self._store_mode != _STORE_VOLUME:
             raise VolumeUnavailable('this database has no volumes')
         _check_identity(volume)
         with self._tx() as db:
             self._create_ingest_tables(db)
+            self._ensure_recovery_tables(db)
             if self._clone_pending_uids(db):
                 raise CloneBusy(
                     'a clone cross-section is still unfinished; volume '
@@ -1893,6 +2444,10 @@ class RangeFeed:
                 raise IngestUnavailable(
                     'an ingest is still receiving; finish or cancel it '
                     'before retiring a volume')
+            if self._recovery_blocks(db):
+                raise VolumeUnavailable(
+                    'a volume replacement is still owed bodies or unbound; '
+                    'finish the repairs before retiring a volume')
             target = db.execute(
                 'SELECT state, capacity FROM rf_volumes WHERE name=?',
                 (volume,)).fetchone()
@@ -2107,10 +2662,18 @@ class RangeFeed:
                     kind, lo, hi = fact
                     hi = min(hi, end)
                     if kind == _DATA:
-                        if self._store_mode == _STORE_VOLUME:
-                            payload = self._read_payload_volume(db, nxt)
-                        else:
-                            payload = self._read_payload_sqlite(db, view_id, nxt)
+                        try:
+                            if self._store_mode == _STORE_VOLUME:
+                                payload = self._read_payload_volume(db, nxt)
+                            else:
+                                payload = self._read_payload_sqlite(db, view_id, nxt)
+                        except PayloadUnavailable:
+                            if not entries:
+                                # Nothing readable yet: stop at the gap so the
+                                # caller can resume from its own known ``after``.
+                                raise
+                            # Deliver the contiguous readable prefix only.
+                            break
                         entries.append(('data', nxt, nxt, payload))
                         pos = nxt
                     else:
@@ -2140,12 +2703,27 @@ class RangeFeed:
             raise UnknownView('payload for %d is no longer retained' % number)
         return row[0]
 
+    def _volume_live(self, name):
+        """True when the volume name has a currently open file to read."""
+        return name in self._volume_files
+
     def _read_payload_volume(self, db, number):
         chunks = db.execute(
             'SELECT volume, off, length FROM rf_extents WHERE lo_num=? ORDER BY volume, off',
             (number,)).fetchall()
         if not chunks:
+            # A committed body whose extents lived on the registered lost
+            # volume (and is not yet restored) is reported as missing.
+            if (self._missing_volume is not None
+                    and db.execute('SELECT 1 FROM rf_repairs WHERE lo_num=?',
+                                   (number,)).fetchone() is not None):
+                raise PayloadUnavailable(
+                    'payload for %d is on a lost volume' % number, number)
             raise UnknownView('payload for %d is no longer retained' % number)
+        for volume, _off, _length in chunks:
+            if not self._volume_live(volume):
+                raise PayloadUnavailable(
+                    'payload for %d is on a lost volume' % number, number)
         total = sum(length for _volume, _off, length in chunks)
         payload = bytearray(total)
         cursor = 0
@@ -2173,6 +2751,22 @@ class RangeFeed:
             if through <= pruned:
                 return pruned
             if self._store_mode == _STORE_VOLUME:
+                # A cleanup line may not cross an owed body that was not
+                # cleaned up before and is still missing: check before the
+                # offset-releasing DELETE so a refusal leaves the line
+                # unchanged.  Bodies below the line are already blocked by it;
+                # bodies above the line stay in rf_repairs until restored or
+                # released by their last view closing.
+                self._ensure_recovery_tables(db)
+                missing = db.execute(
+                    'SELECT MIN(r.lo_num) FROM rf_repairs AS r '
+                    'JOIN rf_facts AS f ON f.lo=r.lo_num AND f.kind=? '
+                    'WHERE r.lo_num>? AND r.lo_num<=?',
+                    (_DATA, pruned, through)).fetchone()[0]
+                if missing is not None:
+                    raise PayloadUnavailable(
+                        'cleanup line cannot cross lost payload %d' % missing,
+                        missing)
                 # Frozen views keep only references; the canonical bytes stay
                 # exactly once on a volume while any view still covers them.
                 db.execute(

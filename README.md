@@ -46,6 +46,44 @@ while True:
         break                             # only now may the old file be removed
 ```
 
+## Lost volume: register the fault and repair missing bodies
+
+If one data volume is physically gone while the SQLite catalog and the other volume survive, the library keeps serving everything still readable and the operator restores the lost bodies through a replacement disk. `PayloadUnavailable` and `RepairNotNeeded` are importable from `rangefeed`; `PayloadUnavailable.number` names the smallest missing number a call ran into.
+
+- A plain open on a missing volume still raises `VolumeUnavailable` and leaves the database untouched. `RangeFeed(path, missing_volume=name)` registers the loss after validating that the library is healthy (both volumes `active`, no pending clone or active ingest, the named volume really absent, the surviving volume openable); otherwise it raises `VolumeUnavailable` and records nothing. After a successful registration later opens need no argument (repeating the same name works too). Once registered, a reappearing old file is ignored until `attach_replacement` binds a new one.
+- `grant()`, bare `Allocator`, `status()['ready']` and terminal facts all keep the original high-water mark and classification. A committed `data` number whose body is missing keeps its `data` state: the identical `settle()` retry succeeds, different bytes or an `unused` reclassification raise `FactConflict`, an explicit `volume=` naming the lost volume raises `VolumeUnavailable`, and auto-selection skips a volume with no bound replacement. Its bytes still occupy the receive quota until restored (a body below the cleanup line no longer counts); a successful repair consumes no extra quota. `prune()` refuses to cross a not-yet-cleaned missing body (`PayloadUnavailable`, smallest blocking number, line unchanged).
+- `page(view_id, after, limit)` returns a contiguous readable prefix if any; if the next entry is a missing body it raises `PayloadUnavailable` with that number, so a caller may resume from its own known healthy `after`. `archiveproof.seal()` likewise raises `PayloadUnavailable` instead of delivering a partial seal. The cleanup/frozen-view boundary is unchanged: a missing body kept only for a view that then closes stops being owed.
+- `pending_repairs()` returns the ascending `(number, length, sha256)` bodies still owed (32-byte original digests), including those below the cleanup line kept only for a live view; an empty list means none. The list survives process changes.
+- `attach_replacement(volume, path)` binds a pre-sized file with exactly the lost volume's original capacity, at a path distinct from the original and from the healthy volume; it returns `None`. A changed path, an unregistered name, or a bad state raises `VolumeUnavailable`; a failed first bind can be corrected and retried, and the same binding may be retried after a reopen. `storage_status()` reports the volume as `missing` while unbound, `rebuilding` while bound with bodies still owed, and `active` once cleared; its `used` counts only restored committed bodies, `reserved` the still-owed bytes, and `writable` is `0` while unbound and `capacity - used - reserved` once bound. While owed bodies remain (or no replacement is bound), starting a clone, an ingest or retirement raises `VolumeUnavailable`.
+- `repair(number, payload, *, before_publish=None)` restores exactly one owed body from upstream bytes. Length and SHA-256 must match the original fact or it raises `FactConflict`; the first success returns `True`, a byte-identical retry returns `False`, and a changed body still raises `FactConflict`. A number that was never owed, or whose last view already closed, raises `RepairNotNeeded`; with no replacement bound a valid repair raises `VolumeUnavailable`. `before_publish` runs once the full body is durable on the replacement but before it is committed and may terminate the process; on reopen the body is still owed, the reservation for its space is intact, ordinary production may use the genuinely free space, and the retry rewrites the correct bytes without disturbing that interim writing.
+
+### Minimal recovery example
+
+The complete runnable version — registration, paging across a gap, attaching a blank replacement, repairing bodies and reopening in a new process — is [`example_recovery.py`](example_recovery.py); its core:
+
+```python
+import hashlib
+from rangefeed import PayloadUnavailable, RangeFeed, VolumeUnavailable
+
+try:
+    RangeFeed('feed.db')                       # plain open: original error
+except VolumeUnavailable:
+    pass
+feed = RangeFeed('feed.db', missing_volume='alpha')  # register once
+print(feed.pending_repairs())                  # [(n, len, sha256), ...]
+
+try:
+    feed.page('export', after, 64)             # stops at a missing body
+except PayloadUnavailable as error:
+    feed.page('export', error.number, 64)      # resume past the known gap
+
+feed.attach_replacement('alpha', 'replacement-alpha.bin')  # same capacity
+feed.repair(3, upstream_body)                   # -> True, then False on retry
+assert feed.pending_repairs() == []
+feed.close()
+RangeFeed('feed.db')                           # no argument needed any more
+```
+
 ## Online clones for a two-volume library
 
 A two-volume library can be cloned into an independent, runnable directory for a drill library or a re-run of batches that were unfinished at a chosen cross-section. The cross-section is a durable metadata pin (high-water mark, grants including unfinished ones, facts, cleanup line and the identities/state of every view); the source keeps issuing numbers, settling bodies, pruning, opening/closing views and reusing volume space while the clone is being prepared. New numbers the drill produces stay inside the clone.
@@ -205,6 +243,7 @@ python3 -m venv .venv
 .venv/bin/python -B demo.py
 .venv/bin/python -B example_export.py
 .venv/bin/python -B example_volumes.py
+.venv/bin/python -B example_recovery.py
 .venv/bin/python -B example_ingest.py
 .venv/bin/python -B example_clone.py
 .venv/bin/python -B example_archiveproof.py
